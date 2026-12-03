@@ -83,6 +83,77 @@ def audit_protocol(params, schema, matrix, freeze, documents, inputs):
     version = params["protocol"]["version"]
     record("lai_qc_version", params["lai"]["qc_version"] in {"main", "best_only", "aerosol_allowed"},
            "LAI质量版本须由原生M6识别；气溶胶修订使用独立版本名以隔离旧年表")
+    from src.M6.scr_denoise_lai import method_identity
+    try:
+        method = method_identity(params)["denoise_method"]
+        validation = params["lai"].get("denoise_validation", {})
+        evaluation = params["lai"].get("denoise_evaluation", {})
+        configured = (method == "none" or validation.get("enabled", False))
+        configured &= (not evaluation.get("measurement_perturbation", False)
+                       or (method != "none" and validation.get("enabled", False)))
+        configured &= evaluation.get("calibration", "disabled") in {"disabled", "pilot", "formal"}
+        if validation:
+            proportions=validation["split_fractions"]
+            configured &= (len(proportions)==3 and all(0 < v < 1 for v in proportions)
+                           and isclose(sum(proportions),1.,abs_tol=1e-12)
+                           and validation["selection_years"][1] < validation["evaluation_years"][0]
+                           and validation["perturb_repetitions"] > 0
+                           and (not validation.get("enabled",False) or
+                                (validation.get("selection_protocol")=="development_lock_validation_holdout_v2"
+                                 and validation.get("masking_rule")=="disjoint_exact_gap_v1"
+                                 and validation.get("reference_coverage_audit")=="retain_ineligible_v1"
+                                 and validation.get("masked_coverage_rule")=="original_observations_only_v1"
+                                 and validation.get("trend_eligibility_rule")=="production_original_years_v2"
+                                 and 0 < validation["synthetic_jump_tail_quantile"] < 1)))
+            specifications=matrix.get("lai_denoise_calibration", {})
+            if validation.get("enabled",False):
+                protocol=matrix.get("lai_denoise_validation_protocol",{})
+                method_fields=("whittaker_candidates","sg_candidates","difference_order","polynomial_order",
+                               "max_gap_slots","min_segment_observations")
+                validation_fields=("selection_years","evaluation_years","split_fractions","gap_lengths",
+                    "masking_fractions","improvement_min","stratum_degradation_max","min_stratum_blocks",
+                    "computable_min","bootstrap_n","alpha","synthetic_max_jump_error_fraction",
+                    "synthetic_jump_tail_quantile")
+                configured &= all(key in protocol and params["lai"]["denoise"].get(key)==protocol[key] for key in method_fields)
+                configured &= all(key in protocol and validation.get(key)==protocol[key] for key in validation_fields)
+            if evaluation.get("calibration", "disabled") != "disabled":
+                configured &= all(validation.get(key)==specifications.get(key) for key in
+                                  ("pilot_repetitions", "formal_repetitions", "bootstrap_n"))
+                configured &= params["block"]["bootstrap_n"]==specifications.get("bootstrap_n")
+                simulation=params["lai"].get("calibration",{})
+                sim_version=simulation.get("simulation_version")
+                if sim_version=="hourly_null_v7":
+                    allowed=set(specifications.get("hourly_null_v7_pilot_scenarios",[]))
+                    scenarios=simulation.get("scenarios",[])
+                    configured &= (evaluation.get("calibration")=="pilot" and bool(scenarios)
+                                   and len(scenarios)==len(set(scenarios)) and set(scenarios)<=allowed
+                                   and isinstance(simulation.get("hourly_null_v7",{}).get("m1_file_roundtrip"),bool))
+                else:
+                    from src.M7.scr_simulate_native_inputs import PARTIAL_SCENARIOS
+                    scenarios=simulation.get("scenarios",[])
+                    permitted=set(specifications.get("partial_simulation_scenarios",PARTIAL_SCENARIOS))
+                    configured &= (sim_version in {"native_m6_partial_v5","native_m6_quality_v6"}
+                                   and sim_version in specifications.get("partial_simulation_versions",["native_m6_partial_v5"])
+                                   and bool(scenarios) and len(scenarios)==len(set(scenarios))
+                                   and set(scenarios)<=permitted and set(scenarios)<=PARTIAL_SCENARIOS)
+            if evaluation.get("measurement_perturbation", False):
+                configured &= all(validation.get(key)==specifications.get(key) for key in
+                                  ("perturb_repetitions", "perturb_scales"))
+                configured &= validation.get("perturb_block_assignment")=="native_pixel_center_configured_block_v1"
+                configured &= validation.get("zero_reference_check")=="candidate_annual_exposure_v2"
+    except (KeyError, ValueError, TypeError):
+        configured = False
+    record("lai_denoise_configuration", configured,
+           "LAI候选、验证阶段、时序划分及扰动开关须相互匹配；候选不得绕过验证")
+    if configured and method != "none":
+        deviations = csv.DictReader(StringIO(inputs["config/deviation_log.csv"].decode("utf-8-sig")))
+        deviation_id = params["lai"]["denoise"].get("deviation_id")
+        recorded = any(row["deviation_id"] == deviation_id and row["status"] == "approved"
+                       and row["outcome_seen"] == "yes" and row["preregistered_or_posthoc"].startswith("posthoc")
+                       for row in deviations)
+    else:
+        recorded = method == "none" if configured else False
+    record("lai_denoise_deviation", recorded, "LAI降噪候选须登记为已见结局后的探索性修订")
     record("spatial_resampling",
            params["block"].get("resampling_unit", "superblock") in {"fixed_space", "superblock"}
            and params["block"]["two_way_cluster"] == ["space", "year"],
@@ -92,6 +163,12 @@ def audit_protocol(params, schema, matrix, freeze, documents, inputs):
            and all(version in inputs[path].decode("utf-8-sig").partition("\n")[0]
                    for path in documents),
            "协议原文、参数、Schema、规范矩阵和冻结登记的版本一致性")
+    if vertical := params.get("q3_vertical"):
+        record("q3_vertical_revision",
+               bool(inputs.get(vertical["amendment"])) and bool(vertical["revision"])
+               and 0 < vertical["dry_percentile"] < 100
+               and 0 < vertical["exposure_end"] < vertical["followup"],
+               "冻结后验转向附件、深层亏缺阈值与固定降水随访窗口")
 
     overall = [params["time"]["year_start"], params["time"]["year_end"]]
     complete = params["lai"]["complete_years"]

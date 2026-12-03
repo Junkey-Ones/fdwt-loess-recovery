@@ -67,3 +67,30 @@ def test_nonforest_keeps_q3_d_eligibility(monkeypatch):
         return {name:[] for name in sensitivity.TABLES}
     monkeypatch.setattr(sensitivity,"fit_route1_models",fit)
     sensitivity.fit_sensitivity("nonforest",events,exposures,[],{},{},params,{})
+
+def test_model_publication_blocks_partial_intervals():
+    """模型级未放行时系数和边际同时清理，点估计及放行模型不变。"""
+    from copy import deepcopy
+    from src.M7.scr_accept_route1 import model_publication
+    models=[dict(analysis_id='m',inference_level='point_estimate'),dict(analysis_id='ok',inference_level='formal')]
+    coefficients=[dict(analysis_id='m',estimate=2.,std_error=.2,ci_low=1.,ci_high=3.,ci_method='union',p_raw=.01,p_holm=.02),dict(analysis_id='ok',estimate=3.,ci_low=2.,ci_high=4.)]
+    margins=[dict(analysis_id='m',predicted_probability=.8,probability_difference=.1,ci_low=.7,ci_high=.9,difference_ci_low=.01,difference_ci_high=.2,ci_method='union')]
+    saved=deepcopy(coefficients[1])
+    with pytest.raises(ValueError,match='残留正式推断'):model_publication(models,coefficients,margins)
+    assert model_publication(models,coefficients,margins,clear=True)>0
+    model_publication(models,coefficients,margins)
+    assert coefficients[0]['estimate']==2 and margins[0]['predicted_probability']==.8
+    assert margins[0]['probability_difference']==.1 and coefficients[1]==saved
+    assert all(coefficients[0][k] is None for k in ('std_error','ci_low','ci_high','ci_method','p_raw','p_holm'))
+    assert margins[0]['difference_ci_high'] is None
+
+
+def test_model_publication_sensitivity_keys():
+    """同模型不同敏感性不串用放行状态，缺失或重复清单必须失败。"""
+    from src.M7.scr_accept_route1 import model_publication
+    ms=[dict(sensitivity=s,analysis_id='m',inference_level=level) for s,level in [('a','sensitivity_interval'),('b','point_estimate')]]
+    rows=[dict(sensitivity=s,analysis_id='m',ci_low=1.,ci_high=2.) for s in ['a','b']]
+    model_publication(ms,rows,[],clear=True)
+    assert rows[0]['ci_low']==1 and rows[1]['ci_low'] is None
+    with pytest.raises(ValueError,match='重复键'):model_publication(ms+ms,rows,[])
+    with pytest.raises(ValueError,match='缺少模型清单'):model_publication([],rows,[])

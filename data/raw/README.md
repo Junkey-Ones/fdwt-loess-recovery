@@ -1,8 +1,8 @@
 # 原始数据目录与来源
 
-**2026-11-13 盘点**。本地共 **27,393 个文件，348.28 GiB**。统计排除本 README，包含 ZIP、已解压副本和 1 份 GLEAM 下载辅助文本。点表格第一列可打开本地目录，最后一列是产品发布或下载入口。具体下载日期、请求编号和许可按批次登记。
+**2026-11-13 盘点**。本地共 **27,393 个文件，348.28 GiB**。统计排除本 README，包含 ZIP、已解压副本和 1 份 GLEAM 下载辅助文本。点表格第一列可打开本地目录，最后一列是产品发布或下载入口。具体下载日期、请求编号和许可按批次登记。研究区边界归档 [`Spatial_extent_of_the_Loess_Plateau.rar`](./Spatial_extent_of_the_Loess_Plateau.rar) 于 2026-11-16 后补入，不计入上述盘点数。
 
-当前主分析期为 **2003–2023 年**，研究区为 **102–115°E、34–41°N**。目录表记录本地覆盖，变量和网格来自代表文件或产品文档。 [研究区登记](../../metadata/study_area_manifest.csv)
+当前主分析期为 **2003–2023 年**，研究区默认为 **102–115°E、34–41°N** 矩形，可选黄土高原边界与该矩形的交集（`loess_plateau` 选项，正式放行以 M0 审计为准）。目录表记录本地覆盖，变量和网格来自代表文件或产品文档。 [研究区登记](../../metadata/study_area_manifest.csv)
 
 ## 文件夹结构
 
@@ -36,6 +36,8 @@ data/raw/
 ├── nasadem/HGT.001/
 ├── aridity/global_ai_pet_v3/Global-AI_ET0__annual_v3_1/
 ├── irrigation/gmia/v5/
+├── Spatial_extent_of_the_Loess_Plateau.rar
+├── Spatial_extent_of_the_Loess_Plateau/
 └── README.md
 ```
 
@@ -52,6 +54,7 @@ data/raw/
 | [`modis/MCD15A3H/V061`](./modis/MCD15A3H/V061/) | 9,615 | 72.640 | 2003–2023，按年归档，45 个组合在已提供的 CMR 查询中无记录 | 4 日，500 m，HDF4 | Lai_500m、FparLai_QC、FparExtra_QC，事件前五年植被暴露 | [NASA Earthdata](https://doi.org/10.5067/MODIS/MCD15A3H.061) |
 | [`soilgrids/v2.0`](./soilgrids/v2.0/) | 6 | 0.105 | 静态，覆盖研究区 | 约 250 m，GeoTIFF | sand 和 clay 各有 0–5、5–15、15–30 cm 的 mean，原生单位 g/kg | [ISRIC SoilGrids](https://isric.org/explore/soilgrids) |
 | [`nasadem/HGT.001`](./nasadem/HGT.001/) | 91 | 1.000 | 静态，91 块核心瓦片 | 1″，1° 瓦片，ZIP | 每瓦片 HGT、NUM 各 3601×3601，用于高程和派生坡度 | [NASA Earthdata](https://doi.org/10.5067/MEaSUREs/NASADEM/NASADEM_HGT.001) |
+| [`Spatial_extent_of_the_Loess_Plateau.rar`](./Spatial_extent_of_the_Loess_Plateau.rar)（已解压 [`Spatial_extent_of_the_Loess_Plateau/`](./Spatial_extent_of_the_Loess_Plateau/)） | 8 | <0.001 | 静态边界，2026-11-16 后补入 | 矢量 Shapefile（RAR 归档），Krasovsky_1940_Albers，1 个 Polygon（fr.shp/fr.prj/fr.shp.xml 等 7 个成员） | 研究区 `loess_plateau` 选项边界：黄土高原范围∩现有矩形；成员 `shape_member=fr.shp`、`prj_member=fr.prj`、`xml_member=fr.shp.xml`；哈希与许可见 [研究区登记](../../metadata/study_area_manifest.csv)（`loess_plateau_prj_clip_v1`），SHA-256 `a6e74b9d…6569e` | [RESDC DATAID=140](https://www.resdc.cn/data.aspx?DATAID=140) |
 
 ## 辅助与背景数据
 
@@ -77,6 +80,7 @@ data/raw/
 - **MODIS**。研究区涉及 `h25v04`、`h25v05`、`h26v04`、`h26v05`、`h27v05`。文件名中的 `AYYYYDDD` 为年与年积日。四日 LAI 的原始值按 0.1 缩放，先识别填充值和 QA，再做合成。八日 LAI 的各瓦片覆盖差异详见历史盘点。 [NASA 瓦片网格](https://modis-land.gsfc.nasa.gov/MODLAND_grid.html) · [历史盘点](../../docs/原始数据清单.md)
 - **SoilGrids**。6 个 TIFF 共用约 250 m 的 Goode Homolosine 网格，覆盖研究区。区内约 2.22% 像元在六层同时为零，文件未标注 NoData，需确认零值含义后再聚合。
 - **NASADEM**。瓦片名表示西南角，核心组合为 N34–N40 × E102–E114。91 份 ZIP 已通过 CRC 校验。坡度计算需保留相邻像元，并处理瓦片边缘的重叠行列。
+- **研究区边界**。[`Spatial_extent_of_the_Loess_Plateau.rar`](./Spatial_extent_of_the_Loess_Plateau.rar) 为 RESDC DATAID=140 黄土高原空间范围（Krasovsky_1940_Albers，1 个 Polygon）。归档只读；解压目录仅作本地副本，生产代码经归档读取 `fr.shp`/`fr.prj`/`fr.shp.xml`。PRJ 为当前几何定义，XML 坐标为历史中间步骤，基准转换为近似处理；许可按 RESDC 注册用户科研教学及数据使用协议，成果标注来源致谢，不再分发或商业使用。登记、哈希与接受状态见 [研究区登记](../../metadata/study_area_manifest.csv)（`loess_plateau_prj_clip_v1`）。
 
 ## 待补数据
 

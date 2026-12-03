@@ -5,3 +5,12 @@ run_alias,run_id,interim_root,frozen_root,outputs_path,logs_path
 2026-11-16_主分析LAI4of5,v1.3.1__25779a905606__207784dc5b9b__seed_m0_v1,data/interim,data/frozen,outputs/2026-11-16_主分析LAI4of5,logs/2026-11-16_主分析LAI4of5
 2026-11-16_主分析LAI5of5中位数修复,v1.3.1__3fb731a4bb5e__2aaf8b5b89f8__seed_m0_v1,data/interim,data/frozen,outputs/2026-11-16_主分析LAI5of5中位数修复,logs/2026-11-16_主分析LAI5of5中位数修复
 2026-11-16_主分析LAI4of5中位数修复,v1.3.1__01ce746536d3__2aaf8b5b89f8__seed_m0_v1,data/interim,data/frozen,outputs/2026-11-16_主分析LAI4of5中位数修复,logs/2026-11-16_主分析LAI4of5中位数修复
+2026-11-18_上游修复后主分析4of5,v1.3.1__e9470a6d00f3__59381d710f1e__seed_m0_v1,data/interim,data/frozen,outputs/2026-11-18_上游修复后主分析4of5,logs/2026-11-18_上游修复后主分析4of5
+2026-11-19_上游修复后主分析5of5,v1.3.1__fc9039c433fe__59381d710f1e__seed_m0_v1,data/interim,data/frozen,outputs/2026-11-19_上游修复后主分析5of5,logs/2026-11-19_上游修复后主分析5of5
+2026-11-20_区间发布修复4of5,v1.3.1__e6aa15ea7678__d98dbcfac374__seed_m0_v1,data/interim,data/frozen,outputs/2026-11-20_区间发布修复4of5,logs/2026-11-20_区间发布修复4of5
+2026-11-20_区间发布修复5of5,v1.3.1__f7fe9dddf537__d98dbcfac374__seed_m0_v1,data/interim,data/frozen,outputs/2026-11-20_区间发布修复5of5,logs/2026-11-20_区间发布修复5of5
+2026-12-01_黄土高原边界确认,v1.3.1__75c202f673c6__434aa616fb6b__seed_m0_v1,data/interim,data/frozen,outputs/2026-12-01_黄土高原边界确认,logs/2026-12-01_黄土高原边界确认
+2026-12-01_黄土高原5年边界确认,v1.3.1__d3b2afef6ded__434aa616fb6b__seed_m0_v1,data/interim,data/frozen,outputs/2026-12-01_黄土高原5年边界确认,logs/2026-12-01_黄土高原5年边界确认
+2026-12-01_黄土高原4年支撑修复,v1.3.1__75c202f673c6__7f17323e1bf9__seed_m0_v1,data/interim,data/frozen,outputs/2026-12-01_黄土高原4年支撑修复,logs/2026-12-01_黄土高原4年支撑修复
+2026-12-02_高原4年降噪盲验证,v1.3.1__46315ad22672__3404570d06ad__seed_m0_v1,data/interim,data/frozen,outputs/2026-12-02_高原4年降噪盲验证,logs/2026-12-02_高原4年降噪盲验证
+2026-12-02_高原4年降噪验收,v1.3.1__46315ad22672__91c07a8f0170__seed_m0_v1,data/interim,data/frozen,outputs/2026-12-02_高原4年降噪验收,logs/2026-12-02_高原4年降噪验收

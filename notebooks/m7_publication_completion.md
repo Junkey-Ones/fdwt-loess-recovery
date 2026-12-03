@@ -1,0 +1,3 @@
+# 本次任务的后台收尾
+
+`m7_publication_completion.py`为本次两个新别名的临时监控程序，不注册系统定时任务。每30秒检查正式M7回执，只有两套均完成才调用只读对比工具。失败、完成或24小时技术等待上限均写入metadata/local/m7_publication_fix_20261120/final_status.json。状态running不代表正式验收通过；最终应同时核对正式对比目录中的summary.json。

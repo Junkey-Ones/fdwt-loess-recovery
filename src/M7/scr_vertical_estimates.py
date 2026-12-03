@@ -1,0 +1,163 @@
+"""估计深层亏缺比例、逐候解除概率及固定窗口降水关联。由统一 M7 入口调用。"""
+import numpy as np
+
+
+def vertical_sample_flow(cohort, params):
+    """按结局记录逐步分母、格点数、空间块数及起始年份簇数。"""
+    threshold = params["q3_vertical"]["dry_percentile"]
+    def flow(estimand, rules):
+        sample = cohort
+        for index, (label, include) in enumerate(rules, 1):
+            before = len(sample)
+            sample = [r for r in sample if include(r)]
+            yield dict(estimand=estimand, step=index, selection=label, n_before=before, n_after=len(sample),
+                       n_grid=len({r["grid_id"] for r in sample}), n_block=len({r["block_id"] for r in sample}),
+                       n_year=len({r["cluster_year"] for r in sample}))
+    risk = ("风险队列", lambda r: r["risk_eligible"])
+    return [*flow("dry_at_root_recovery", [("条件A", lambda r: r["condition_a"]),
+                                          ("终止候深层有效", lambda r: r["dry_at_end"] is not None)]),
+            *flow("deep_release_probability", [risk, ("最低候深层有效", lambda r: r["deep_smp_min"] is not None),
+                                                  ("最低候深层亏缺", lambda r: r["deep_smp_min"] <= threshold)]),
+            *flow("early_extreme_storage_difference", [risk, ("早期降水可判", lambda r: r["early_extreme"] is not None),
+                  ("储量端点有效", lambda r: r["storage_change_mm"] is not None),
+                  ("调整变量完整", lambda r: all(r[k] is not None and np.isfinite(r[k]) for k in
+                                              ("season_sin", "season_cos", "smp_min", "deep_smp_min", "prior_precip_mm", "year")))])]
+
+
+def estimate_vertical(cohort, params):
+    """以事件为分析单位，按固定空间块重抽样，缺测随访在最后有效候删失。"""
+    settings = params["q3_vertical"]
+    horizon = settings["followup"]
+    rng = np.random.default_rng(params["random"]["seed"])
+    repetitions = params["block"]["bootstrap_n"]
+    output = []
+
+    def summarize(name, sample, statistics, estimate, unit, times, eligible):
+        # 按块预聚合充分统计量，避免每次重抽数万条事件。
+        blocks = sorted({r["block_id"] for r in sample})
+        by_block = {block: index for index, block in enumerate(blocks)}
+        totals = None
+        for row in sample:
+            value = statistics(row)
+            if totals is None:
+                totals = np.zeros((len(blocks), *value.shape))
+            totals[by_block[row["block_id"]]] += value
+        point = estimate(totals.sum(axis=0)) if sample else np.full(len(times), np.nan)
+        from src.M7.scr_fit_route1_models import effective_count
+        n_eff = effective_count([r["block_id"] for r in sample]) if sample else 0.0
+        replicates = []
+        if len(blocks) >= params["infer"]["min_blocks"] and len(sample) >= params["infer"]["min_n"] and n_eff >= params["infer"]["min_n_eff"]:
+            for _ in range(repetitions):
+                weights = rng.multinomial(len(blocks), [1 / len(blocks)] * len(blocks))
+                replicates.append(estimate(np.tensordot(weights, totals, axes=1)))
+        alpha = params["multiple_testing"]["family_alpha"]
+        for i, step in enumerate(times):
+            boot = [rep[i] for rep in replicates if np.isfinite(rep[i])]
+            interval = (len(boot) >= repetitions * params["block"]["bootstrap_min_success_fraction"]
+                        and np.isfinite(point[i]) and len(set(boot)) > 1)
+            lo, hi = np.quantile(boot, [alpha/2, 1-alpha/2]) if interval else (None, None)
+            output.append(dict(estimand=name, followup=step, estimate=float(point[i]) if np.isfinite(point[i]) else None,
+                               unit=unit, n_eligible=eligible, n_used=len(sample), n_block=len(blocks), n_eff=n_eff,
+                               ci_low=lo, ci_high=hi, bootstrap_success=len(boot),
+                               interval_method="fixed_space_percentile" if interval else
+                               ("point_only" if np.isfinite(point[i]) else "not_estimable")))
+
+    condition = [r for r in cohort if r["condition_a"]]
+    known = [r for r in condition if r["dry_at_end"] is not None]
+    summarize("dry_at_root_recovery", known, lambda r: np.array([int(r["dry_at_end"]), 1]),
+              lambda x: np.array([x[0]/x[1]]), "fraction", [0], len(condition))
+    primary = output[-1]
+    n_dry = sum(r["dry_at_end"] for r in known)
+    primary.update(n_dry=n_dry, n_unknown=len(condition)-len(known),
+                   unknown_bound_low=n_dry/len(condition) if condition else None,
+                   unknown_bound_high=(n_dry+len(condition)-len(known))/len(condition) if condition else None)
+    for label, baseline_dry in (("initially_dry", True), ("initially_wet", False)):
+        subset = [r for r in condition if r["deep_smp_min"] is not None
+                  and (r["deep_smp_min"] <= settings["dry_percentile"]) == baseline_dry]
+        observed = [r for r in subset if r["dry_at_end"] is not None]
+        summarize(f"dry_at_recovery_{label}", observed, lambda r: np.array([int(r["dry_at_end"]), 1]),
+                  lambda x: np.array([x[0]/x[1]]), "fraction", [0], len(subset))
+    risk = [r for r in cohort if r["risk_eligible"] and r["deep_smp_min"] is not None
+            and r["deep_smp_min"] <= settings["dry_percentile"]]
+    steps = np.arange(1, horizon+1)
+
+    def recovery(total):
+        at_risk, released = total
+        hazard = np.divide(released, at_risk, out=np.full(horizon, np.nan), where=at_risk > 0)
+        probability = 1 - np.cumprod(1 - hazard)
+        if np.any(probability == 1):
+            probability[np.argmax(probability == 1):] = 1
+        return probability
+
+    summarize("deep_release_probability", risk,
+              lambda r: np.array([steps <= r["followup_observed"], steps == (r["release_time"] or -1)]),
+              recovery, "fraction", steps.tolist(), len(risk))
+    summarize("confirmed_deep_release_probability", risk,
+              lambda r: np.array([steps <= r["sustained_observed"], steps == (r["sustained_release"] or -1)]),
+              recovery, "fraction", steps.tolist(), len(risk))
+    def before_next(row):
+        offset = row["next_start_offset"]
+        return min(row["followup_observed"], max(0, offset-1)) if offset is not None else row["followup_observed"]
+
+    summarize("deep_release_before_next_drought", risk,
+              lambda r: np.array([steps <= before_next(r),
+                                  (steps <= before_next(r)) & (steps == (r["release_time"] or -1))]),
+              recovery, "fraction", steps.tolist(), len(risk))
+    def restricted_mean(total):
+        survival = 1 - recovery(total)
+        return np.array([1 + np.sum(survival[:-1])])
+
+    summarize("restricted_mean_time_to_release", risk,
+              lambda r: np.array([steps <= r["followup_observed"], steps == (r["release_time"] or -1)]),
+              restricted_mean, "pentad", [horizon], len(risk))
+    for row in output:
+        if row["estimand"] == "deep_release_probability":
+            row["n_at_risk"] = sum(r["followup_observed"] >= row["followup"] for r in risk)
+        elif row["estimand"] == "confirmed_deep_release_probability":
+            row["n_at_risk"] = sum(r["sustained_observed"] >= row["followup"] for r in risk)
+        elif row["estimand"] == "deep_release_before_next_drought":
+            row["n_at_risk"] = sum(before_next(r) >= row["followup"] for r in risk)
+    adjustment = ["early_extreme", "season_sin", "season_cos", "smp_min", "deep_smp_min", "prior_precip_mm"]
+    eligible = [r for r in cohort if r["risk_eligible"]]
+    complete = [r for r in eligible if all(r[k] is not None and np.isfinite(r[k])
+                                           for k in [*adjustment, "year", "storage_change_mm"])]
+    years = sorted({r["year"] for r in complete})[1:]
+
+    def design_row(row):
+        return np.array([1., *(float(row[k]) for k in adjustment), *(row["year"] == y for y in years)])
+
+    def cross_products(row):
+        design = design_row(row)
+        return np.outer(design, np.append(design, row["storage_change_mm"]))
+
+    def rain_difference(stats):
+        gram = stats[:, :-1]
+        if np.linalg.matrix_rank(gram) != len(gram):
+            return np.array([np.nan])
+        return np.array([np.linalg.solve(gram, stats[:, -1])[1]])
+
+    summarize("early_extreme_storage_difference", complete, cross_products, rain_difference, "mm",
+              [horizon], len(eligible))
+    output[-1].update(n_exposed=sum(r["early_extreme"] for r in complete),
+                      n_unexposed=sum(not r["early_extreme"] for r in complete))
+    row = output[-1]
+    row.update(space_ci_low=row["ci_low"], space_ci_high=row["ci_high"],
+               ci_low=None, ci_high=None, interval_method="point_only" if row["estimate"] is not None else "not_estimable")
+    year_count = len({r["cluster_year"] for r in complete})
+    row["n_year"] = year_count
+    if (row["space_ci_low"] is not None and min(row["n_exposed"], row["n_unexposed"]) >= params["infer"]["min_event_per_arm"]
+            and year_count >= params["infer"]["year_score_bootstrap"]["min_clusters"]):
+        from scipy.stats import t
+        from src.M7.scr_fit_route1_models import dependence
+        x = np.stack([design_row(r) for r in complete])
+        y = np.array([r["storage_change_mm"] for r in complete])
+        beta = np.linalg.lstsq(x, y, rcond=None)[0]
+        covariance = dependence([{"year": r["cluster_year"]} for r in complete], x, y, beta,
+                                "mean", [r["block_id"] for r in complete])
+        if covariance is not None and np.isfinite(covariance[1, 1]) and covariance[1, 1] > 0:
+            half = t.ppf(1-params["multiple_testing"]["family_alpha"]/2,
+                         min(year_count, row["n_block"])-1) * np.sqrt(covariance[1, 1])
+            low, high = row["estimate"] - half, row["estimate"] + half
+            row.update(cluster_ci_low=low, cluster_ci_high=high, ci_low=min(low, row["space_ci_low"]),
+                       ci_high=max(high, row["space_ci_high"]), interval_method="space_and_two_way_envelope")
+    return output

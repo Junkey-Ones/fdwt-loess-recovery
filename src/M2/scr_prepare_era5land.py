@@ -58,7 +58,8 @@ def aggregate_pentad(days, config):
 
     result = {}
     counts, gaps = [], []
-    for name in STATE:
+    layer_names = tuple(f"sm_l{i}_mm" for i in (1, 2, 3) if f"sm_l{i}_mm" in days)
+    for name in (*STATE, *layer_names):
         values = days[name]
         valid = np.isfinite(values)
         count = valid.sum(axis=0)
@@ -70,8 +71,9 @@ def aggregate_pentad(days, config):
         ok = ((count >= config["state_min_valid_days"])
               & (longest <= config["state_max_consecutive_missing_days"]))
         result[name] = np.where(ok, np.nansum(values, axis=0) / np.maximum(count, 1), np.nan)
-        counts.append(count)
-        gaps.append(longest)
+        if name in STATE:
+            counts.append(count)
+            gaps.append(longest)
     if not config["flux_requires_complete_days"]:
         raise ValueError("当前 M2 仅支持完整日通量。")
     for name in FLUX:
@@ -155,9 +157,14 @@ def monthly_values(task):
         for start in chunks:
             stop = min(n_days, start + days_per_batch)
             a, b = start * 24, stop * 24
-            root_soil = sum(read(source, coords, f"swvl{i}", a, b) * thickness
-                            for i, thickness in enumerate(settings["root_layer_thickness_m"], 1))
+            root_soil = 0
+            layers = {}
+            for i, thickness in enumerate(settings["root_layer_thickness_m"], 1):
+                storage = read(source, coords, f"swvl{i}", a, b) * thickness
+                root_soil = root_soil + storage
+                layers[f"sm_l{i}_mm"] = daily_mean(storage) * scale
             part = {
+                **layers,
                 "sm_0_100_mm": daily_mean(root_soil) * scale,
                 "sm_deep_mm": daily_mean(read(source, coords, "swvl4", a, b))
                 * settings["deep_layer_thickness_m"] * scale,
@@ -188,7 +195,7 @@ def monthly_values(task):
     return values
 
 
-def prepare_era5land(root, destination, params, bbox, tables, progress, runtime=None):
+def prepare_era5land(root, destination, params, bbox, tables, progress, runtime=None, *, study_geometry=None):
     """按年流式写日表和候表。调用方须先校验 M1 哈希回执。"""
     from contextlib import ExitStack, closing
     from netCDF4 import Dataset
@@ -218,8 +225,21 @@ def prepare_era5land(root, destination, params, bbox, tables, progress, runtime=
         _, _, lat, lon = native_axes(source)
     _, _, grid = spatial_grid(lat, lon, bbox, params["grid"]["resolution_deg"],
                               settings["earth_radius_km"], version)
+    source_grid_n = len(grid)
+    source_area = sum(row["area_km2"] for row in grid)
+    selected = np.arange(source_grid_n)
+    if "study_area" in params:
+        from src.M2.scr_clip_study_area import clip_grid
+        selected, grid = clip_grid(grid, study_geometry,
+            {**params, "study_area": {**params["study_area"], "rectangle_bbox": bbox}})
+    emit(progress, "M2", "研究区筛选", f"格点 {source_grid_n} → {len(grid)}；面积 {sum(g['area_km2'] for g in grid):.3f} km²")
     if not grid:
         raise ValueError("冻结边界与原生网格没有交叠。")
+    retained_area = sum(row["area_km2"] for row in grid)
+    save_rows("study_area_sample_flow", [dict(study_area="loess_plateau" if study_geometry else "rectangle",
+        n_grid_before=source_grid_n, n_grid_after=len(grid), n_grid_excluded=source_grid_n-len(grid),
+        n_grid_partial=sum(row.get("study_area_fraction",1.) < 1.-1e-9 for row in grid),  # 数值容差
+        area_before_km2=source_area,area_after_km2=retained_area,area_excluded_km2=source_area-retained_area)])
     save_rows("time_pentad_calendar", calendar)
     west, south, east, north = bbox
     lat0 = np.deg2rad((south+north)/2)
@@ -237,6 +257,8 @@ def prepare_era5land(root, destination, params, bbox, tables, progress, runtime=
     grid_ids = pa.array([row["grid_id"] for row in grid])
 
     def batch(name, values, time_columns):
+        time_count = len(next(iter(time_columns.values())))
+        values = {key: value.reshape(time_count, -1)[:, selected] for key, value in values.items()}
         width = len(grid_ids)
         valid = np.logical_and.reduce([np.isfinite(values[field]) for field in (*STATE, *FLUX)]).ravel()
         n = len(valid)

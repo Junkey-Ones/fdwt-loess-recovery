@@ -1,4 +1,4 @@
-"""编排 M3–M10，检查冻结交接并原子发布模块目录。
+"""编排 M3–M9，检查冻结交接并原子发布模块目录。
 作者：Codex。版本：v0.1.0。运行：python -m workflow.run_module route1。
 输入：冻结身份、上游回执和补充输入登记。输出：模块表、回执和状态。
 """
@@ -16,6 +16,25 @@ from .progress import emit
 from .run_era5land import csv_bytes, frozen_context, run_era5land, update_status
 
 
+def candidate_gate_passed(gate, name, required_years):
+    """仅接受指定有效年方案的独立留出放行，不借用其他方案的结果。"""
+    return any(row.get("candidate")==name and row.get("release_status")=="passed"
+               and row.get("split")=="holdout" and row.get("phase")=="evaluation"
+               and row.get("valid_years_required")==required_years for row in gate)
+
+
+def candidate_sensitivity_permitted(study_area,gate,name,required_years,lock):
+    """黄土高原检查本地留出；矩形仅接受M0核验并持续复核的主评价方法锁。"""
+    if study_area=="rectangle":
+        local=[row for row in gate if row.get("candidate")==name and row.get("valid_years_required")==required_years
+               and row.get("split")=="holdout" and row.get("phase")=="evaluation"
+               and row.get("release_status")=="rectangle_sensitivity_only"]
+        return bool(lock and lock.get("primary_run_id") and lock.get("candidate")==name
+                    and lock.get("valid_years_required")==required_years and len(local)==1)
+    if study_area=="loess_plateau":return candidate_gate_passed(gate,name,required_years)
+    raise ValueError("降噪对照研究区未登记。")
+
+
 def verify_file(root, item, digest):
     """核对项目内文件及登记哈希，返回路径。"""
     path = (root / item["path"]).resolve()
@@ -24,7 +43,33 @@ def verify_file(root, item, digest):
     return path
 
 
-def registered_inputs(root, path, digest):
+def publish_registered_report(root, stage_dir, output_dir, filename, receipt, digest):
+    """只发布回执登记且哈希一致的报告；历史回执未登记时跳过。"""
+    source=(stage_dir / filename).resolve()
+    if not source.is_relative_to(root):
+        raise ValueError("报告路径超出项目范围。")
+    relative=source.relative_to(root).as_posix()
+    entries=[entry for entry in receipt["output_files"] if entry.get("path")==relative]
+    if len(entries)>1:
+        raise ValueError(f"报告回执存在重复登记：{relative}")
+    if not entries:
+        return False
+    verified=verify_file(root,entries[0],digest)
+    atomic_write(output_dir / filename,verified.read_bytes())
+    return True
+
+
+def supplement_processing_identity(params, study_area, variant, code_hash):
+    """对冻结配置、研究区和规范变体计算附加输入处理身份。"""
+    if not code_hash:
+        raise ValueError("附加输入处理身份缺少冻结代码哈希。")
+    return sha256(json_bytes({"params": params, "study_area": study_area, "variant": variant,
+                              "code_hash": code_hash})).hexdigest()
+
+
+def registered_inputs(root, path, digest, *, study_area="rectangle", denoise_method="none", boundary_sha256=None,
+                      lai_qc_version=None, lai_mask_version=None, processing_identity=None, validation_enabled=False,
+                      vertical=False):
     """读取附加交接登记，验证标准表和对应原始文件哈希。"""
     if not path.is_file():
         return {}, []
@@ -33,8 +78,26 @@ def registered_inputs(root, path, digest):
     files = [{"path": path.relative_to(root).as_posix(), "sha256": sha256(content).hexdigest()}]
     datasets = {}
     for name, entry in sorted(evidence.items()):
+        if vertical and (name.startswith("lai_") or name == "vegetation_grid_year"):
+            continue
         if entry.get("status") != "accepted" or not entry.get("sources"):
             continue
+        if entry.get("study_area", "rectangle") != study_area:
+            # 其他研究区的登记不得复用；忽略后由本区域的原生输入构建。
+            continue
+        if study_area != "rectangle" and (not boundary_sha256 or entry.get("boundary_sha256") != boundary_sha256):
+            raise ValueError(f"附加交接缺少匹配的研究区原始边界哈希：{name}")
+        recorded_identity = entry.get("processing_identity_sha256")
+        strict_identity = (study_area != "rectangle" or denoise_method != "none" or
+                           (validation_enabled and name in {"vegetation_grid_year","lai_validation_series","lai_validation_manifest"}))
+        if (strict_identity or recorded_identity is not None) and (
+                not processing_identity or recorded_identity != processing_identity):
+            raise ValueError(f"附加交接处理身份不匹配或缺失，禁止复用：{name}")
+        if name == "vegetation_grid_year" and entry.get("denoise_method", "none") != denoise_method:
+            raise ValueError("附加LAI年表的处理方法与当前冻结不匹配。")
+        if name == "lai_native_stacks" and (entry.get("qc_version") != lai_qc_version
+                                             or entry.get("mask_version") != lai_mask_version):
+            raise ValueError("完整原生LAI栈缺少匹配的QA与掩膜版本。")
         source_paths = [verify_file(root, item, digest) for item in entry["sources"]]
         if any(not source.is_relative_to(root / "data/raw") for source in source_paths):
             raise ValueError(f"原生证据路径超出原始数据目录：{name}")
@@ -46,8 +109,94 @@ def registered_inputs(root, path, digest):
     return datasets, [{"path": item["path"], "sha256": item["sha256"]} for item in files]
 
 
+def verify_supplement_support(registration, supplements, tables, digest, module, *, strict):
+    """按实际 M2/M3 交接哈希核对新研究区或降噪外部输入。"""
+    if not strict or not registration.is_file():
+        return
+    evidence=json.loads(registration.read_bytes())
+    names={"M3": ("grid_support",),
+           "M6": ("vegetation_grid_year", "grid_static_covariates", "lai_native_stacks", "lai_denoise_failure", "lai_quality_audit", "lai_validation_series", "lai_validation_manifest"),
+           "M7": ("lai_native_stacks",)}.get(module, ())
+    for name in names:
+        if name not in supplements:
+            continue
+        required=["grid_manifest"]
+        if name in {"vegetation_grid_year", "lai_native_stacks", "lai_denoise_failure", "lai_quality_audit", "lai_validation_series", "lai_validation_manifest"}:
+            required += ["grid_mask", "grid_active_pentad"]
+        for table in required:
+            if table not in tables or evidence[name].get(f"{table}_sha256") != digest(tables[table]):
+                raise ValueError(f"附加交接缺少匹配的 {table} 支撑哈希：{name}")
+
+
+def validate_external_lai_failures(path, params, schema, grid_path, *, annual_path=None, quality_path=None):
+    """分批核验外部逐像元失败表的结构、范围、原因和候选身份。"""
+    import math
+    import re
+    import sqlite3
+    import pyarrow.parquet as pq
+    from src.M6.scr_denoise_lai import method_identity
+    source=pq.ParquetFile(path)
+    if source.schema_arrow.names != schema["columns"]:
+        raise ValueError("外部LAI失败审计字段与登记Schema不一致。")
+    grids=set(pq.read_table(grid_path,columns=["grid_id"]).column("grid_id").to_pylist())
+    method=method_identity(params)
+    first,last=params["lai"]["complete_years"]
+    failure_area=defaultdict(float)
+    # 使用临时磁盘索引校验主键，避免全域逐像元键进入内存。
+    with TemporaryDirectory(prefix="lai_failure_keys_") as scratch:
+        db=sqlite3.connect(str(Path(scratch)/"keys.sqlite"))
+        try:
+            db.execute("PRAGMA journal_mode=OFF")
+            db.execute("CREATE TABLE seen (grid_id TEXT, year INTEGER, tile TEXT, pixel_id INTEGER, "
+                       "PRIMARY KEY(grid_id,year,tile,pixel_id)) WITHOUT ROWID")
+            for batch in source.iter_batches(batch_size=2048):
+                keys=[]
+                for row in batch.to_pylist():
+                    counts=[row.get(k) for k in ("n_failed_short","n_failed_rank","n_failed_numerical")]
+                    if (row.get("grid_id") not in grids or not isinstance(row.get("year"),int)
+                            or not first<=row["year"]<=last or not isinstance(row.get("tile"),str)
+                            or not re.fullmatch(r"h\d{2}v\d{2}",row["tile"])
+                            or not isinstance(row.get("pixel_id"),int) or not 0<=row["pixel_id"]<2400**2
+                            or not isinstance(row.get("area_m2"),(int,float)) or not math.isfinite(row["area_m2"]) or row["area_m2"]<=0
+                            or not isinstance(row.get("n_observed"),int) or not isinstance(row.get("n_failed"),int)
+                            or not 1<=row["n_failed"]<=row["n_observed"]<=92
+                            or any(not isinstance(n,int) or n<0 for n in counts) or sum(counts)!=row["n_failed"]
+                            or any(row.get(k)!=v for k,v in method.items())):
+                        raise ValueError("外部LAI失败审计包含无效记录或不匹配的方法身份。")
+                    keys.append((row["grid_id"],row["year"],row["tile"],row["pixel_id"]))
+                    failure_area[row["grid_id"],row["year"]]+=row["area_m2"]
+                try:
+                    db.executemany("INSERT INTO seen VALUES (?,?,?,?)",keys)
+                except sqlite3.IntegrityError as error:
+                    raise ValueError("外部LAI失败审计存在重复像元主键。") from error
+        finally:
+            db.close()
+    if annual_path is None or quality_path is None:
+        return
+    annual={}
+    for batch in pq.ParquetFile(annual_path).iter_batches(columns=["grid_id","year","vegetation_product","total_native_area"]):
+        for row in batch.to_pylist():
+            if row["vegetation_product"]!="mcd15a3h":continue
+            key=(row["grid_id"],row["year"])
+            if key in annual or row["total_native_area"] is None or not math.isfinite(row["total_native_area"]) or row["total_native_area"]<=0:
+                raise ValueError("外部LAI年表的格点年重复或总面积无效。")
+            annual[key]=row["total_native_area"]
+    covered=set()
+    fields=["grid_id","year","failed_area_fraction",*method.keys()]
+    for batch in pq.ParquetFile(quality_path).iter_batches(columns=fields):
+        for row in batch.to_pylist():
+            key=(row["grid_id"],row["year"]);fraction=row["failed_area_fraction"]
+            if (key in covered or key not in annual or fraction is None or not math.isfinite(fraction)
+                    or not 0<=fraction<=1+1e-6 or any(row.get(k)!=v for k,v in method.items())
+                    or not math.isclose(failure_area.get(key,0.),fraction*annual[key],rel_tol=1e-6,abs_tol=1e-6)):
+                raise ValueError("外部LAI失败明细与格点年度质量审计不闭合。")
+            covered.add(key)
+    if covered!=set(annual) or not set(failure_area).issubset(covered):
+        raise ValueError("外部LAI失败审计缺少格点年或存在多余格点年。")
+
+
 def compute_module(module, tables, supplements, params, plan, matrix, stage=None, schema=None, progress=None,
-                   identity=None, study_bbox=None):
+                   identity=None, study_bbox=None, calibration_dir=None, project_root=None):
     """从已核验的输入计算模块表及状态。"""
     import pyarrow.parquet as pq
     from src.M3.scr_build_climatology import build_climatology
@@ -68,9 +217,6 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
     from src.M8.scr_describe_exits import cumulative_incidence, sample_audit
     from src.M8.scr_fit_cause_specific import fit_cause_specific
     from src.M9.scr_match_events import match_grid_events
-    from src.M10.scr_review_results import review_events
-    from src.M10.scr_audit_handoffs import review_handoffs, summarize_missing
-
     def read(name, columns=None, *, events=None):
         if events is not None and not events:
             return []
@@ -84,7 +230,12 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
         emit(progress, module, "读取候序列", operation="读取", path=tables["grid_pentad"])
         series = pq.read_table(tables["grid_pentad"], columns=columns)
         series = series.sort_by([(key, "ascending") for key in series_keys])
-        return (row for batch in series.to_batches(max_chunksize=8192) for row in batch.to_pylist())
+        done = 0
+        stage_name = "识别闪旱与审计候选" if module == "M4" else "派生格点结局"
+        for batch in series.to_batches(max_chunksize=8192):
+            yield from batch.to_pylist()
+            done += batch.num_rows
+            emit(progress, module, stage_name, done=done, total=series.num_rows, unit="候记录")
 
     def event_pentads(events, columns):
         by_grid = defaultdict(list)
@@ -97,8 +248,11 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
                                filters=[("grid_id", "in", sorted(by_grid))])
         series = series.sort_by([("grid_id", "ascending"), ("t_abs", "ascending")])
         rows = (row for batch in series.to_batches(max_chunksize=8192) for row in batch.to_pylist())
-        for grid_id, group in groupby(rows, key=lambda row: row["grid_id"]):
+        total = len(by_grid)
+        for index, (grid_id, group) in enumerate(groupby(rows, key=lambda row: row["grid_id"]), 1):
             yield grid_id, by_grid.pop(grid_id), list(group)
+            if module == "M7":
+                emit(progress, module, "构建模型风险集", done=index, total=total, unit="格点")
         if by_grid:
             raise ValueError("部分事件找不到对应的格点候序列。")
 
@@ -115,9 +269,11 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
         if required not in supplements:
             return {}, "conditional_skipped", {"missing": ["MCD12Q1.061", "MCD12Q2.061"], "required_handoff": required}
         emit(progress, module, "读取格点支持", operation="读取", path=supplements[required])
+        emit(progress, "M3", "格点支撑与物候")
         support, mask, phenology = prepare_support(json.loads(supplements[required].read_bytes()),
                                                   read("grid_manifest"), params, plan["variant"])
         result.update(grid_mask=mask, grid_phenology_year=phenology)
+        emit(progress, "M3", "构建气候态与活跃候")
         if stage is None:
             climate, pentads, active = build_climatology(read("grid_pentad_base_era5land"), support,
                                                          params, plan["product_combo"])
@@ -129,30 +285,44 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
         columns = [*series_keys, "smp", "year", "pentad", "active_flag", "grid_version",
                    "soil_product", "precip_product", "phenology_mode", "phenology_fallback",
                    "active_window_length_L", "land_cover"]
+        emit(progress, "M4", "识别闪旱与审计候选")
         result["event_master_base"], result["event_candidate_audit"] = detect_events(
             ordered_pentads(columns), params, ordered=True)
+        emit(progress, "M4", "连接区域事件")
         result["event_regional"], result["event_regional_member"] = connect_regions(
             result["event_master_base"], read("grid_manifest"), params)
     elif module == "M5":
         columns = [*series_keys, "year", "pentad", "smp", "active_flag", "qc_status",
-                   "p_mm", "p95_mm", "p95_usable", "w"]
+                   "p_mm", "p95_mm", "p95_usable", "w", "sm_deep_mm", "deep_smp"]
         event_groups = defaultdict(list)
         for event in read("event_master_base"):
             event_groups[event["product"], event["grid_id"], event["support_id"]].append(event)
         names = ("event_master", "event_precip", "event_branch", "event_recovery_trajectory")
         result.update((name, []) for name in (*names, "wet_process_membership"))
+        from src.M5.scr_vertical_state import derive_vertical_state
+        result["event_vertical_state"] = []
         groups = groupby(ordered_pentads(columns), key=lambda row: tuple(row[k] for k in series_keys[:3]))
-        for index, (key, group) in enumerate(groups, 1):
+        for key, group in groups:
             pentads = list(group)
             values = derive_outcomes(event_groups.pop(key, ()), pentads, params)
+            result["event_vertical_state"].extend(derive_vertical_state(values[0], pentads, params))
             for name, rows in zip(names, values):
                 result[name].extend(rows)
             result["wet_process_membership"].extend(assign_wet_processes(values[0], values[2], pentads, params))
-            emit(progress, "M5", "派生格点结局", done=index, unit="格点")
+
         if event_groups:
             raise ValueError("部分事件找不到对应的完整格点候序列。")
+        emit(progress, "M5", "建立空间超块")
         result["superblock_membership"] = build_superblocks(result["event_master"], read("grid_manifest"))
     elif module == "M6":
+        evaluation=params["lai"].get("denoise_evaluation",{})
+        if evaluation.get("measurement_perturbation",False):
+            if not params["lai"].get("denoise_validation",{}).get("enabled",False):
+                raise ValueError("测量扰动须同时启用LAI候选验证。")
+            if params["lai"].get("denoise",{}).get("method","none")=="none":
+                raise ValueError("测量扰动须选用一个经过验证的降噪候选。")
+            if "lai_native_stacks" not in supplements and (stage is None or not (stage/"lai_native_stacks.parquet").is_file()):
+                raise ValueError("测量扰动需要原生LAI生成的完整格点栈或已登记等价栈。")
         emit(progress, "M6", "汇总背景气候", "打开 ERA5-Land 日表", operation="读取", path=tables["grid_day_era5land"])
         daily = pq.ParquetFile(tables["grid_day_era5land"])
         def climate_batches():
@@ -169,12 +339,25 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
         static = {row["grid_id"]: row for row in extra("grid_static_covariates")}
         for grid_id, values in climate.items():
             static.setdefault(grid_id, {}).update(values)
-        annual = extra("vegetation_grid_year")
+        annual = [] if params.get("q3_vertical") else extra("vegetation_grid_year")
         events = read("event_master")
+        if params.get("q3_vertical"):
+            from src.M6.scr_vertical_cohort import baseline_covariates, build_vertical_cohort
+            blocks = {row["grid_id"]: row["block_id"] for row in read("grid_manifest")}
+            result["event_vertical_cohort"] = build_vertical_cohort(
+                events, read("event_vertical_state"), blocks, params)
+            result["event_exposure"] = list(baseline_covariates(events, static, params))
+            details.update(q3_design="vertical", n_vertical_event=len(result["event_vertical_cohort"]))
+            return result, status, details
         vegetation_by_grid = defaultdict(list)
         for row in annual:
             vegetation_by_grid[row["grid_id"]].append(row)
-        exposures, clusters = [], defaultdict(list)
+        exposures, baseline_exposures, clusters = [], [], defaultdict(list)
+        from copy import deepcopy
+        from src.M6.scr_denoise_lai import method_identity
+        baseline_params = deepcopy(params)
+        baseline_params["lai"].setdefault("denoise", {})["method"] = "none"
+        baseline_method = method_identity(baseline_params)
         total = len({row["grid_id"] for row in events})
         emit(progress, "M6", "连接事件前暴露", "筛选并排序事件格点的候序列", total=total, unit="格点")
         done = 0
@@ -185,12 +368,68 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
             linked, _ = link_exposures(group, rows, vegetation_by_grid[grid_id], static, params,
                                        include_audit=False, variant=plan["variant"])
             exposures.extend(linked)
+            baseline_annual = [dict(row, vegetation_annual_mean=(row["vegetation_annual_mean"]
+                if (row.get("denoise_method") or "none") == "none" else row.get("baseline_annual_mean")),
+                denoise_status="passed", **baseline_method) for row in vegetation_by_grid[grid_id]]
+            baseline, _ = link_exposures(group, rows, baseline_annual, static, baseline_params,
+                                         include_audit=False, variant=plan["variant"])
+            baseline_exposures.extend(baseline)
             for row in linked:
                 if row["LAI_window_eligible"]:
                     clusters[grid_id, row["year"]].append(row["episode_id"])
             done += 1
         emit(progress, "M6", "审计暴露簇", f"核对 {len(clusters)} 个格点×年份暴露簇")
         result["event_exposure"] = exposures
+        result["event_exposure_baseline"] = baseline_exposures
+        from src.M6.scr_exposure_stability import exposure_stability,phenology_support_audit,exposure_loss_by_stratum
+        result["lai_exposure_stability"] = exposure_stability(annual, exposures, events, params)
+        result["lai_exposure_loss_stratum"] = exposure_loss_by_stratum(
+            baseline_exposures, exposures, {row["grid_id"]:row["block_id"] for row in read("grid_manifest", events=events)})
+        result["lai_exposure_support_audit"] = (phenology_support_audit(exposures,events,read("grid_phenology_year"),params)
+                                                 if "grid_phenology_year" in tables else [])
+        if "grid_phenology_year" not in tables:
+            details["lai_phenology_support_audit"]="物候年度表缺失，未执行支持审计"
+        result["lai_quality_audit"] = extra("lai_quality_audit")
+        quality_fields=("stddev_area_slot_histogram","stddev_special_area_slot_histogram",
+                        "stddev_missing_field_area_slots","annual_observed_area_slot_fraction",
+                        "active_observed_area_day_fraction")
+        quality_path=supplements.get("lai_quality_audit")
+        source_columns=set(pq.ParquetFile(quality_path).schema_arrow.names) if quality_path is not None else set()
+        details["lai_quality_diagnostic_availability"] = {
+            "source_supplied":quality_path is not None,
+            "source_row_count":len(result["lai_quality_audit"]),
+            "missing_source_fields":[name for name in quality_fields if name not in source_columns],
+            "non_null_rows":{name:sum(row.get(name) is not None for row in result["lai_quality_audit"])
+                             if name in source_columns else None for name in quality_fields},
+        }
+        result["lai_validation_series"] = extra("lai_validation_series")
+        result["lai_validation_manifest"] = extra("lai_validation_manifest")
+        result["lai_denoise_validation"], result["lai_denoise_gate"] = [], []
+        if params["lai"].get("denoise_validation", {}).get("enabled"):
+            if not {"lai_validation_series","lai_validation_manifest"} <= supplements.keys():
+                raise ValueError("降噪验证缺少独立源像元清单或年度序列。")
+            emit(progress, "M6", "验证降噪候选")
+            from src.M6.scr_validate_denoise import run_blind_validation,production_year_eligibility
+            mode="fixed_season" if plan.get("variant")=="fixed_season" else "dynamic"
+            original_eligibility=production_year_eligibility(annual,params,phenology_mode=mode)
+            lock_audit=plan.get("method_lock_audit")
+            if plan.get("study_area")=="loess_plateau" and lock_audit is not None:
+                from src.M6.scr_method_lock import load_reusable_validation
+                lock=params["lai"].get("method_lock")
+                if (project_root is None or not isinstance(lock,dict)
+                        or lock_audit.get("source_alias")!=lock.get("source_alias")
+                        or lock_audit.get("primary_run_id")!=lock.get("source_run_id")
+                        or lock_audit.get("gate_sha256")!=lock.get("gate_sha256")):
+                    raise ValueError("同区域验证复用缺少匹配的冻结方法锁。")
+                result["lai_denoise_validation"],result["lai_denoise_gate"],details["lai_validation_reuse"] = load_reusable_validation(
+                    project_root,lock,params,result["lai_validation_series"],result["lai_validation_manifest"],
+                    original_eligibility,phenology_mode=mode)
+            else:
+                result["lai_denoise_validation"], result["lai_denoise_gate"] = run_blind_validation(
+                    result["lai_validation_series"], params,study_area=plan.get("study_area","rectangle"),
+                    method_lock_evidence=lock_audit,original_eligibility=original_eligibility,
+                    sample_manifest=result["lai_validation_manifest"],
+                    report=lambda stage, detail, **counts: emit(progress, module, stage, detail, **counts))
         result["exposure_cluster_audit"] = audit_clusters(clusters, params, variant=plan["variant"])
         result["vegetation_grid_year"] = annual
         details["complete_cases"] = {
@@ -200,6 +439,10 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
             details["missing"] = [name for name in ("vegetation_grid_year", "grid_static_covariates")
                                   if name not in supplements]
     elif module == "M7":
+        evaluation = params["lai"].get("denoise_evaluation", {})
+        if evaluation.get("calibration", "disabled") not in {"disabled", "pilot", "formal"}:
+            raise ValueError("Q3模拟校准只支持 disabled、pilot 或 formal。")
+        emit(progress, "M7", "构建模型风险集")
         from src.M7.scr_q1_diagnostics import censor_audit, followup_subset, annual_companions
         events = read("event_master")
         blocks = {row["grid_id"]: row["block_id"] for row in read("grid_manifest")}
@@ -222,21 +465,108 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
                                                               exposure_version=exposure_version))
         result["route1_recovery_person_pentad"] = risk
         exposures = read("event_exposure")
+        if params.get("q3_vertical"):
+            from src.M7.scr_vertical_estimates import estimate_vertical, vertical_sample_flow
+            cohort = read("event_vertical_cohort")
+            result["q3_vertical_estimates"] = estimate_vertical(cohort, params)
+            result["q3_vertical_sample_flow"] = vertical_sample_flow(cohort, params)
+        result["route1_denoise_comparison"] = []
+        result["route1_denoise_sample_summary"] = []
+        result["route1_denoise_isolation"] = []
+        result["route1_denoise_block_influence"] = []
+        result["route1_measurement_sensitivity"] = []
+        result["route1_measurement_summary"] = []
+        method = params["lai"].get("denoise", {}).get("method", "none")
+        if method != "none":
+            if "lai_denoise_gate" not in tables or "event_exposure_baseline" not in tables:
+                raise ValueError("降噪候选缺少M6验证门和原始暴露，不能进入M7。")
+            emit(progress, "M7", "降噪共同样本对照")
+            gate = read("lai_denoise_gate")
+            cfg = params["lai"]["denoise"]
+            name = (f"whittaker_{cfg['whittaker_lambda']}" if method == "whittaker"
+                    else f"local_sg_{cfg['sg_window']}")
+            required_years=(params["sensitivity"]["lai"]["relaxed_valid_years"] if plan.get("variant")=="lai_four_of_five"
+                            else params["lai"]["main_requires_full"])
+            lock=plan.get("method_lock_audit") if plan.get("study_area","rectangle")=="rectangle" else None
+            permitted=candidate_sensitivity_permitted(plan.get("study_area","rectangle"),gate,name,required_years,lock)
+            if not permitted:
+                raise ValueError("降噪候选尚未通过独立留出和突变验收，不能进入M7推断。")
+            from src.M7.scr_denoise_comparison import audit_lai_isolation,compare
+            base_exposures = read("event_exposure_baseline")
+            result["route1_denoise_isolation"] = audit_lai_isolation(events,base_exposures,exposures,risk,params)
+            superblocks = {row["block_id"]: row["superblock_id"] for row in read("superblock_membership")}
+            result["route1_denoise_comparison"], details["denoise_common_sample"] = compare(
+                events, base_exposures, exposures, risk, blocks, superblocks, params, identity or {},
+                report=lambda stage, detail, **counts: emit(progress,"M7",stage,detail,**counts))
+            summary = details["denoise_common_sample"]
+            result["route1_denoise_sample_summary"] = [{**{key:value for key,value in summary.items()
+                if key != "model_manifest"}, "land_cover_counts":json.dumps(summary.get("land_cover_counts",{}),
+                ensure_ascii=False,sort_keys=True), "analysis_role":"posthoc_exploratory_common_sample"}]
+            if params["lai"].get("denoise_evaluation", {}).get("leave_block_out", False):
+                from src.M7.scr_denoise_comparison import leave_block_out
+                result["route1_denoise_block_influence"] = leave_block_out(
+                    events,base_exposures,exposures,risk,blocks,superblocks,params,identity or {},
+                    report=lambda stage, detail, **counts: emit(progress,"M7",stage,detail,**counts))
+            if evaluation.get("measurement_perturbation",False):
+                stack_path=tables.get("lai_native_stacks") or supplements.get("lai_native_stacks")
+                if stack_path is None or calibration_dir is None:
+                    raise ValueError("测量扰动要求已登记、覆盖完整格点的原生LAI栈及检查点目录。")
+                from src.M6.scr_perturb_lai import empirical_residuals
+                from src.M7.scr_measurement_sensitivity import run_sensitivity
+                residuals=empirical_residuals(read("lai_denoise_validation"),name)
+                radius=params["lai"]["denoise_validation"]["modis_sphere_radius_m"]
+                earth=params["native_era5land"]["earth_radius_km"]*1000
+                expected_areas={r["grid_id"]:r["area_km2"]*1e6*(radius/earth)**2 for r in read("grid_manifest")}
+                result["route1_measurement_sensitivity"],result["route1_measurement_summary"] = run_sensitivity(
+                    events,exposures,risk,blocks,superblocks,params,identity or {},
+                    stack_path=stack_path,expected_areas=expected_areas,
+                    annual_reference=read("vegetation_grid_year"),residuals=residuals,
+                    checkpoint_dir=calibration_dir.parent / "measurement_sensitivity",
+                    report=lambda stage, detail, **counts: emit(progress,"M7",stage,detail,**counts))
+            # 后验候选只能进入探索对照，主表继续使用原始暴露。
+            exposures = base_exposures
+        elif evaluation.get("measurement_perturbation",False):
+            raise ValueError("测量扰动需先选择通过验证的LAI候选方法。")
+        emit(progress, "M7", "拟合主模型与空间自举")
         from src.M7.scr_recovery_distribution import recovery_distribution
-        details["model_candidate_samples"] = audit_model_samples(events, exposures, risk)
+        details["model_candidate_samples"] = audit_model_samples(events, exposures, risk, include_lai=not params.get("q3_vertical"))
+        for row in result.get("q3_vertical_sample_flow", []):
+            details["model_candidate_samples"][row["estimand"]] = {
+                key: row[key] for key in ("n_after", "n_grid", "n_block", "n_year")}
         superblocks = {row["block_id"]: row["superblock_id"] for row in read("superblock_membership")}
         result["q1_recovery_distribution"] = recovery_distribution(events, exposures, blocks, superblocks, params)
         result["q2_fr_grid_year"], result["q2_fr_spatial"] = summarize_fr_support(events, blocks, superblocks, params)
         result.update(fit_route1_models(events, exposures, risk, blocks, superblocks, params, identity or {},
             report=lambda stage, detail, **counts: emit(progress, "M7", stage, detail, **counts)))
+        result["denoise_calibration_replicate"], result["denoise_calibration_summary"] = [], []
+        if evaluation.get("calibration", "disabled") != "disabled":
+            if calibration_dir is None:
+                raise ValueError("模拟校准缺少运行身份对应的检查点目录。")
+            from copy import deepcopy
+            emit(progress, "M7", "模拟校准")
+            from src.M7.scr_denoise_calibration import run_calibration
+            simulation_params=deepcopy(params)
+            simulation_params["lai"]["calibration"]["variant"]=plan.get("variant", "main")
+            result["denoise_calibration_replicate"], result["denoise_calibration_summary"] = run_calibration(
+                simulation_params,identity or {},calibration_dir,mode=evaluation["calibration"],
+                report=lambda stage, detail, **counts: emit(progress,"M7",stage,detail,**counts))
+            details["denoise_calibration_mode"]=evaluation["calibration"]
         from src.M7.scr_accept_route1 import audit_annual, audit_curve, four_year_support
-        details["four_year_support"] = four_year_support(exposures, blocks, events, risk)
+        if not params.get("q3_vertical"):
+            details["four_year_support"] = four_year_support(exposures, blocks, events, risk)
         details["analysis_scheme"] = matrix.get("variant_labels", {}).get(plan.get("variant"), {}).get("label", exposure_version)
+        if params.get("q3_vertical"):
+            details["analysis_scheme"] = "Q3 根区恢复与深层土壤水响应"
         details["model_status"] = {row["analysis_id"]: row["inference_level"] for row in result["model_fit_manifest"]}
+        emit(progress, "M7", "模型诊断与匹配")
         from src.M7.scr_model_diagnostics import model_diagnostics
         result["model_diagnostics"] = model_diagnostics(result["model_fit_manifest"], result["model_result"], params)
         from src.M7.scr_psm_contrasts import psm_analysis
-        psm_tables, details["psm"] = psm_analysis(events, exposures, blocks, params)
+        if params.get("q3_vertical"):
+            psm_tables = {name: [] for name in ("psm_pairs", "psm_balance", "psm_contrast")}
+            details["psm"] = {"status": "not_applicable_to_vertical_q3"}
+        else:
+            psm_tables, details["psm"] = psm_analysis(events, exposures, blocks, params)
         result.update(psm_tables)
         for name in SENSITIVITY_TABLES.values():
             result[name] = []
@@ -259,6 +589,7 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
             for name, rows in outputs.items():
                 result[name].extend(rows)
 
+        emit(progress, "M7", "敏感性与分支补充")
         for version in settings["model_sensitivities"]:
             if version not in horizons and version not in settings["q1_censor_sensitivities"]:
                 fit_model_sensitivity(version, risk)
@@ -273,6 +604,7 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
                 report=lambda stage,detail,**counts: emit(progress,"M7",stage,f"FZ补充 · {detail}",**counts))
             for name,rows in supplement.items():result[name].extend(rows)
             details["branch_supplements"]={"status":"computed",**branch_audit}
+        emit(progress, "M7", "恢复风险及随访窗")
         result["q1_recovery_risk"], details["q1_recovery_risk"] = recovery_time_baseline(
             risk, events, blocks, settings["recovery_risk_h"], settings["recovery_time_df"], params["infer"],
             params=params, superblocks=superblocks,
@@ -302,6 +634,7 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
             details["q1_recovery_risk_sensitivity"][version] = support
             result["q1_curve_uncertainty"].extend(dict(row,version=version,H=horizon)
                 for row in support.pop("uncertainty_rows",[]))
+        emit(progress, "M7", "年度汇总与趋势")
         result["q1_annual"], result["q2_annual"] = summarize(events, params)
         result["e1a_grid_year"],result["e1a_frequency_model"] = [],[]
         details["e1a"] = {"status":"missing_grid_mask"}
@@ -333,6 +666,11 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
             for row in trend_estimates(result["q1_annual"], params, minimum_years=minimum)
         ]
         status = "descriptive_only"
+        from src.M7.scr_accept_route1 import model_publication
+        model_publication(result["model_fit_manifest"], result["model_result"], result["model_marginal"])
+        model_publication(result["sensitivity_model_manifest"], result["sensitivity_model_result"],
+                          result["sensitivity_model_marginal"])
+        details["model_publication_check"] = "passed"
         details["q1_trend_status"] = {row["metric"]: row["status"] for row in result["trend_estimate"]}
         details["sensitivity_model_status"] = {
             f"{row['sensitivity']}:{row['analysis_id']}": row["inference_level"]
@@ -363,6 +701,7 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
         blocks = {row["grid_id"]: row["block_id"] for row in read("grid_manifest")}
         events = read("event_master")
         series = read("grid_pentad", [*series_keys, "smp", "p_mm", "p95_mm", "p95_usable"], events=events)
+        emit(progress, "M8", "编码退出与随访")
         person, exits, gate = encode_exits(events, series, params, blocks)
         result.update(route2_person_pentad=person, route2_exit=exits)
         result["route2_sample_audit"], result["route2_cif"] = [], []
@@ -370,6 +709,7 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
         settings = params["route2"]
         gate["sensitivity"] = {}
         horizons = {"main": settings["h"], **params["sensitivity"]["followup"]}
+        emit(progress, "M8", "样本审计与原因别分析")
         for version, horizon in horizons.items():
             if version == "main":
                 followup, outcomes, outcome_gate = person, exits, gate
@@ -397,25 +737,90 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
         status, details = gate["status"], gate
     elif module == "M9":
         main = read("event_master")
+        vertical = bool(params.get("q3_vertical"))
+        if vertical:
+            from src.M7.scr_vertical_estimates import estimate_vertical
+            result["q3_cross_product"] = [dict(row, product_combo=plan["product_combo"])
+                                          for row in read("q3_vertical_estimates")]
+            details["vertical_missing_inputs"] = []
         result["cross_product_event_match"] = []
         result["cross_product_match_summary"] = []
+        emit(progress, "M9", "登记待评估规格")
         result["spec_manifest"] = [dict(estimand=estimand, specification=variant, status="pending")
                                    for estimand, definition in matrix["estimands"].items()
+                                   if not vertical or not estimand.startswith("lai_")
                                    for variant in definition["specifications"]]
         missing = []
+        emit(progress, "M9", "跨产品事件匹配")
         for combo in params["products"]["combinations"]:
             if combo == params["products"]["main"]:
                 continue
             name = f"event_master_{combo}"
+            replaced_rain = False
+            if vertical and combo.split("__")[0] == plan["product_combo"].split("__")[0]:
+                rain_table = f"precip_pentad_{combo}"
+                if rain_table in supplements:
+                    from src.M9.scr_replace_precipitation import replace_precipitation
+                    order = ["grid_version", "grid_id", "support_id", "t_abs"]
+                    rain = pq.read_table(supplements[rain_table], columns=[*order, "year", "pentad", "p_mm"])
+                    rain = rain.sort_by([(field, "ascending") for field in order])
+                    rows = (row for batch in rain.to_batches(max_chunksize=8192) for row in batch.to_pylist())
+                    cohort = replace_precipitation(main, read("event_vertical_cohort"), rows, params)
+                    result["q3_cross_product"].extend(dict(row, product_combo=combo) for row in
+                        estimate_vertical(cohort, params) if row["estimand"] == "early_extreme_storage_difference")
+                    matched = [r for r in cohort if r["risk_eligible"] and r["rain_support_matched"]]
+                    estimate = result["q3_cross_product"][-1]
+                    estimate.update(n_matched_grid=len({r["grid_id"] for r in matched}),
+                                    n_matched_event=len(matched),
+                                    n_known_exposure=sum(r["early_extreme"] is not None for r in matched))
+                    estimate["support_status"] = (
+                        "no_matching_grid" if not matched else
+                        "no_known_exposure" if not estimate["n_known_exposure"] else
+                        "no_complete_contrast" if not estimate["n_exposed"] or not estimate["n_unexposed"] else
+                        estimate["interval_method"])
+                    details.setdefault("vertical_rain_support", {})[combo] = dict(
+                        n_matched_grid=len({r["grid_id"] for r in matched}), n_matched_event=len(matched),
+                        n_known=sum(r["early_extreme"] is not None for r in matched),
+                        n_exposed=estimate["n_exposed"], n_unexposed=estimate["n_unexposed"],
+                        status=estimate["support_status"])
+                    replaced_rain = True
+                else:
+                    details["vertical_missing_inputs"].append(rain_table)
             if name not in supplements:
-                missing.append(combo)
+                if not replaced_rain:
+                    missing.append(combo)
                 continue
             alternatives = extra(name)
             if any(row["product"] != combo for row in alternatives):
                 raise ValueError(f"替代事件表的产品标识不符：{combo}")
+            if vertical and combo.split("__")[0] != plan["product_combo"].split("__")[0]:
+                cohort_name = f"event_vertical_cohort_{combo}"
+                pentad_name, grid_name = f"grid_pentad_{combo}", f"grid_manifest_{combo}"
+                cohort = None
+                if pentad_name in supplements and grid_name in supplements:
+                    from src.M9.scr_product_cohort import product_cohort
+                    order = ["grid_version", "grid_id", "support_id", "t_abs"]
+                    data = pq.read_table(supplements[pentad_name], columns=[*order, "product_combo", "deep_smp",
+                                         "sm_deep_mm", "p_mm", "p95_mm", "p95_usable"])
+                    data = data.sort_by([(field, "ascending") for field in order])
+                    rows = (r for batch in data.to_batches(max_chunksize=8192) for r in batch.to_pylist())
+                    cohort = product_cohort(alternatives, rows, extra(grid_name), params, combo)
+                elif cohort_name in supplements:
+                    cohort = extra(cohort_name)
+                if cohort is not None:
+                    keys = {row["episode_id"] for row in cohort}
+                    if len(keys) != len(cohort) or keys != {row["episode_id"] for row in alternatives}:
+                        raise ValueError(f"替代产品的深层队列与事件库不一致：{combo}")
+                    result["q3_cross_product"].extend(dict(row, product_combo=combo)
+                                                      for row in estimate_vertical(cohort, params))
+                else:
+                    details["vertical_missing_inputs"].append(cohort_name)
             common_keys = {(row["grid_version"], row["support_id"]) for row in main}
             alt_keys = {(row["grid_version"], row["support_id"]) for row in alternatives}
             if len(common_keys | alt_keys) > 1:
+                if vertical:
+                    details.setdefault("matching_support_differs", []).append(combo)
+                    continue
                 raise ValueError(f"事件匹配需要相同网格与空间支撑：{combo}")
             matches = match_grid_events(main, alternatives, params["robustness"]["match_tolerance"])
             n, a, b = len(matches), len(main), len(alternatives)
@@ -426,40 +831,11 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
             result["cross_product_event_match"].extend(dict(row, product_combo=combo) for row in matches)
         status = "descriptive_only"
         details["missing"] = missing
-    elif module == "M10":
-        events = read("event_master")
-        batches = pq.ParquetFile(tables["grid_pentad"]).iter_batches(
-            columns=[*series_keys, "smp", "p_mm", "p95_mm", "p95_usable"])
-        review = review_events(events, (row for batch in batches for row in batch.to_pylist()), params)
-        result["review_event_recalc"] = review
-        result["missing_exclusion_unknown_summary"] = summarize_missing(events)
-        n_recovered = sum(row["t_e"] is not None for row in events)
-        n_candidates = pq.ParquetFile(tables["event_candidate_audit"]).metadata.num_rows
-        flow = [
-            ("M4", "候选进入事件库", n_candidates, len(events)),
-            ("M5", "有恢复终止", len(events), n_recovered),
-            ("M7", "路线一条件 A", n_recovered, sum(row["route1_A_eligible"] for row in events)),
-            ("M7", "条件 A 降水接续活跃窗资格", sum(row["route1_A_eligible"] for row in events),
-             sum(row["route1_FR_eligible"] for row in events)),
-            ("M7", "符合活跃窗资格且降水接续可判", sum(row["route1_FR_eligible"] for row in events),
-             sum(row["route1_FR_eligible"] and row["F_R"] is not None for row in events)),
-        ]
-        result["sample_flow"] = [dict(analysis_id="route1", step_order=i, module=owner, step_name=step,
-                                      n_before=before, n_after=after, n_excluded=before-after, unit="event",
-                                      product=plan["product_combo"], definition_id=plan["variant"])
-                                 for i, (owner, step, before, after) in enumerate(flow, 1)]
-        details.update(event_count=len(events), reviewed=len(review),
-                       review_target=params["review"]["minimum_events"],
-                       review_target_met=len(review) >= params["review"]["minimum_events"],
-                       pending=["独立事件识别复算", "模型复核与论文图表"])
-        checks = [row["passed"] for row in review]
-        if schema is not None:
-            totals, validation = review_handoffs(tables, schema)
-            result["review_table_totals"] = totals
-            details["handoff_audit_passed"] = all(row["passed"] for row in (*totals, *validation.values()))
-            checks.append(details["handoff_audit_passed"])
-            atomic_write(stage / "review_schema_validation.json", json_bytes(validation))
-        status = "descriptive_only" if all(checks) else "failed"
+        if vertical:
+            for row in result["q3_cross_product"]:
+                soil, rain = row["product_combo"].split("__")
+                bottom = params["deep"]["era5_depth_cm" if soil == "era5land" else "gldas_depth_cm"]
+                row.update(soil_product=soil, precip_product=rain, depth_top_cm=bottom[0], depth_bottom_cm=bottom[1])
     return result, status, details
 
 
@@ -503,8 +879,8 @@ def write_climatology(stage, path, support, params, combo, definitions, progress
         (pa.string(), "product_code product_combo soil_product precip_product clim_version phenology_mode "
                       "land_cover climatology_qc_status"),
         (pa.int64(), "clim_start_year clim_end_year sm_n balance_n p_n p_nonzero_n sm_rank_n p95_n "
-                     "balance_rank_n active_window_length_L"),
-        (pa.float64(), "p_zero_fraction p95_mm smp balance_p w"),
+                     "balance_rank_n deep_rank_n active_window_length_L"),
+        (pa.float64(), "p_zero_fraction p95_mm smp deep_smp sm_l1_smp sm_l2_smp sm_l3_smp balance_p w"),
         (pa.bool_(), "p95_usable active_flag phenology_fallback"),
     ):
         types.update(dict.fromkeys(fields.split(), data_type))
@@ -517,12 +893,15 @@ def write_climatology(stage, path, support, params, combo, definitions, progress
         writers = [stack.enter_context(pq.ParquetWriter(stage / f"{name}.parquet", schema))
                    for name, schema in zip(names, schemas)]
         done = 0
+        total = sum(1 for key in source["grid_id"].unique().to_pylist()
+                    if key in support and support[key]["mask_include"])
+        emit(progress, "M3", "气候态归并", total=total, unit="格点")
         while batch := list(islice(groups, 16)):
             outputs = build_climatology((row for group in batch for row in group), support, params, combo)
             for name, result, schema, writer in zip(names, outputs, schemas, writers):
                 writer.write_table(arrow_table(name, result, definitions[name], schema))
             done += len(batch)
-            emit(progress, "M3", "气候态归并", done=done, unit="格点")
+            emit(progress, "M3", "气候态归并", done=done, total=total, unit="格点")
 
 
 def run_downstream(root, plan, config_path, params, load_config, progress):
@@ -559,6 +938,7 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
         return {**upstream, **plan, "run_id": upstream["run_id"], "module_status": statuses}
     if not revision and not inheritance:
         record, identity, output, logs, study_bbox = frozen_context(root, plan, config_path, params, digest)
+    plan={**plan,"method_lock_audit":record.get("method_lock_audit")}
     schema = load_config(root / "config/schema_registry.yaml")["tables"]
     matrix = load_config(root / "config/specification_matrix.yaml")
     frozen = (root / params["output"]["frozen"]).resolve()
@@ -581,6 +961,9 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
     route1_reports = {"q1_recovery_risk": "q1_recovery_risk.csv",
                       "route1_year_wild_sensitivity": "route1_year_wild_sensitivity.csv",
                       "model_diagnostics": "model_diagnostics.csv",
+                      **{name: f"{name}.csv" for name in ("route1_denoise_comparison", "route1_denoise_sample_summary", "route1_denoise_isolation", "route1_denoise_block_influence",
+                          "route1_measurement_sensitivity", "route1_measurement_summary",
+                          "denoise_calibration_replicate", "denoise_calibration_summary")},
                       "psm_pairs": "psm_pairs.csv",
                       "psm_balance": "psm_balance.csv",
                       "psm_contrast": "psm_contrast.csv",
@@ -602,8 +985,22 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
                       "trend_estimate": "q1_trend_result.csv", "q2_lag_result": "q2_lag_result.csv",
                       **{name: f"{name}.csv" for name in ("model_fit_manifest", "model_result", "model_marginal",
                                                         "route1_model_uncertainty", "q2_fr_spatial")}}
+    if params.get("q3_vertical"):
+        route1_reports["q3_vertical_estimates"] = "q3_vertical_estimates.csv"
+        route1_reports["q3_vertical_sample_flow"] = "q3_vertical_sample_flow.csv"
+        route1_reports = {name: target for name, target in route1_reports.items()
+                          if not name.startswith(("route1_denoise", "route1_measurement", "denoise_calibration", "psm_"))}
     with index_lock(logs / ".downstream.lock"):
-        supplements, evidence = registered_inputs(root, registration, digest)
+        area_evidence = record.get("study_area_audit", {}).get("external_input_sha256", {})
+        supplements, evidence = registered_inputs(root, registration, digest,
+            vertical=bool(params.get("q3_vertical")),
+            study_area=plan.get("study_area", "rectangle"),
+            denoise_method=params["lai"].get("denoise", {}).get("method", "none"),
+            boundary_sha256=next(iter(area_evidence.values()), None),
+            lai_qc_version=params["lai"]["qc_version"], lai_mask_version=params["lai"]["mask_version"],
+            validation_enabled=params["lai"].get("denoise_validation", {}).get("enabled",False),
+            processing_identity=supplement_processing_identity(params,plan.get("study_area", "rectangle"),
+                                                              plan.get("variant", "main"),record["code_hash"]))
         m2_path = logs / "module_io_M2.json"
         index_outputs(json.loads(m2_path.read_bytes()))
         base_inputs = [item(m2_path), *evidence]
@@ -652,6 +1049,10 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
                 raise ValueError(f"缺少 {module} 冻结回执，无法接续。")
             native = {}
             native_supplements = supplements
+            verify_supplement_support(registration, supplements, tables, digest, module,
+                strict=(plan.get("study_area", "rectangle") != "rectangle" or
+                        params["lai"].get("denoise", {}).get("method", "none") != "none" or
+                        params["lai"].get("denoise_validation", {}).get("enabled",False)))
             if module == "M3" and "grid_support" not in supplements:
                 from src.M3.scr_prepare_native_support import native_support_sources
 
@@ -666,7 +1067,13 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
             if module == "M6":
                 from src.M6.scr_prepare_native import native_sources
 
+                if (params["lai"].get("denoise", {}).get("method", "none") != "none" and
+                        "vegetation_grid_year" in supplements and
+                        not {"lai_denoise_failure", "lai_quality_audit"} <= supplements.keys()):
+                    raise ValueError("外部降噪LAI年表缺少逐像元失败审计或格点质量审计，禁止进入M6。")
                 missing = {"vegetation_grid_year", "grid_static_covariates"} - supplements.keys()
+                if params.get("q3_vertical"):
+                    missing.discard("vegetation_grid_year")
                 emit(progress, "M6", "盘点原生输入", "查找未由冻结交接提供的原始产品")
                 native = native_sources(root, params, missing)
                 files = [path for paths in native.values() for path in paths]
@@ -679,6 +1086,10 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
                          done=len(files), total=len(files), unit="文件")
             if reused:
                 receipt = json.loads(receipt_path.read_bytes())
+                if module=="M6" and plan.get("study_area")=="loess_plateau" and plan.get("method_lock_audit"):
+                    from src.M6.scr_method_lock import verify_reuse_provenance
+                    inputs.extend(verify_reuse_provenance(root,params["lai"]["method_lock"],params,
+                        receipt.get("details",{}).get("lai_validation_reuse"),inputs))
                 if receipt["run_id"] != record["run_id"] or receipt["input_files"] != inputs:
                     raise ValueError(f"{module} 输入已变化，请使用新别名。")
                 index_outputs(receipt)
@@ -690,14 +1101,19 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
                     with TemporaryDirectory(dir=destination, prefix=".stage-") as tmp:
                         stage = Path(tmp) / module
                         stage.mkdir()
+                        if (module == "M6" and "vegetation_grid_year" in supplements and
+                                params["lai"].get("denoise", {}).get("method", "none") != "none"):
+                            from shutil import copyfile
+                            validate_external_lai_failures(supplements["lai_denoise_failure"],params,
+                                schema["lai_denoise_failure"],tables["grid_manifest"],
+                                annual_path=supplements["vegetation_grid_year"],quality_path=supplements["lai_quality_audit"])
+                            copyfile(supplements["lai_denoise_failure"], stage / "lai_denoise_failure.parquet")
                         if native and module == "M3":
                             from csv import DictReader
                             import pyarrow.parquet as pq
                             from src.M3.scr_prepare_native_support import prepare_native_support
 
-                            with (root / "metadata/study_area_manifest.csv").open(encoding="utf-8-sig") as stream:
-                                bbox, = [json.loads(row["bbox"]) for row in DictReader(stream)
-                                         if row["acceptance_status"] == "accepted"]
+                            bbox = study_bbox
                             rows, audit = prepare_native_support(native["grid_support"],
                                 pq.read_table(tables["grid_manifest"]).to_pylist(), params, bbox,
                                 lambda stage, detail, **counts: emit(progress, module, stage, detail, **counts))
@@ -706,17 +1122,21 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
                             atomic_write(stage / "grid_support_audit.json", json_bytes(audit))
                             native_supplements = {**supplements, "grid_support": target}
                         if native and module == "M6":
+                            emit(progress, module, "准备原生输入")
                             from src.M6.scr_prepare_native import prepare_native_inputs
 
-                            with (root / "metadata/study_area_manifest.csv").open(encoding="utf-8-sig") as stream:
-                                from csv import DictReader
-
-                                bbox, = [json.loads(row["bbox"]) for row in DictReader(stream)
-                                         if row["acceptance_status"] == "accepted"]
+                            bbox = study_bbox
                             native_supplements = dict(supplements)
+                            capture = params["lai"].get("denoise_evaluation", {}).get("measurement_perturbation",False)
+                            if capture and ("vegetation_grid_year" not in native or
+                                            not params["lai"].get("denoise_validation", {}).get("enabled",False)):
+                                raise ValueError("测量扰动须由原生LAI生成完整栈，并启用降噪验证。")
                             prepared = prepare_native_inputs(native, tables, params, bbox,
                                 lambda stage, detail, **counts: emit(progress, "M6", stage, detail, **counts),
-                                workers=plan["runtime"]["effective"]["workers"])
+                                workers=plan["runtime"]["effective"]["workers"],
+                                native_stack_path=stage / "lai_native_stacks.parquet" if capture else None,
+                                native_failure_path=(stage / "lai_denoise_failure.parquet" if
+                                    "vegetation_grid_year" in native else None))
                             for done, (name, rows) in enumerate(prepared.items()):
                                 emit(progress, "M6", "写入原生输入表", f"{name}.parquet · {len(rows)} 行",
                                      done=done, total=len(prepared), unit="表", operation="写入", path=stage / f"{name}.parquet")
@@ -726,7 +1146,12 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
                         emit(progress, module, "执行计算")
                         result, status, details = compute_module(module, tables, native_supplements, params, plan, matrix,
                                                                  stage=stage, schema=schema, progress=progress,
-                                                                 identity=identity, study_bbox=study_bbox)
+                                                                 identity=identity, study_bbox=study_bbox,
+                                                                 calibration_dir=logs / "M7" / "denoise_calibration",project_root=root)
+                        if module=="M6" and details.get("lai_validation_reuse"):
+                            from src.M6.scr_method_lock import verify_reuse_provenance
+                            inputs.extend(verify_reuse_provenance(root,params["lai"]["method_lock"],params,
+                                details["lai_validation_reuse"],inputs))
                         emit(progress, module, "写入产物", operation="写入", path=stage)
                         for name, rows in result.items():
                             if name in native:
@@ -737,6 +1162,10 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
                                 definition = {**definition, "columns": [column for column in definition["columns"]
                                                                        if column != "route1_FR_eligible"]}
                             write_table(stage / f"{name}.parquet", rows, definition)
+                        if module == "M6":
+                            for name in ("lai_exposure_loss_stratum","lai_denoise_gate"):
+                                if name in result:
+                                    atomic_write(stage / f"{name}.csv",csv_bytes(schema[name]["columns"],result[name]))
                         if module == "M7":
                             from src.M7.scr_accept_route1 import model_report
                             atomic_write(stage / "m7_acceptance.md", model_report(result, details).encode("utf-8"))
@@ -751,53 +1180,12 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
                             lines = ["# 路线二出口审计", "", f"状态为 {status}。", "",
                                      *(f"- {reason}" for reason in details["reasons"])]
                             atomic_write(stage / "route2_exit_report.md", ("\n".join(lines) + "\n").encode("utf-8"))
+                        if module == "M9" and "q3_cross_product" in result:
+                            atomic_write(stage / "q3_cross_product.csv",
+                                         csv_bytes(schema["q3_cross_product"]["columns"], result["q3_cross_product"]))
                         if "sample_flow" in result:
                             atomic_write(stage / "sample_flow.csv",
                                          csv_bytes(schema["sample_flow"]["columns"], result["sample_flow"]))
-                        if module == "M10":
-                            from src.M10.scr_audit_handoffs import review_deviations
-
-                            deviation = (logs / "deviation_log.csv").read_bytes()
-                            if sha256(deviation).hexdigest() != record["input_sha256"]["config/deviation_log.csv"]:
-                                raise ValueError("冻结偏离登记副本哈希不符。")
-                            columns = schema["deviation_log"]["columns"]
-                            deviation_rows = review_deviations(deviation, columns)
-                            atomic_write(stage / "review_deviation_audit.csv",
-                                         csv_bytes([*columns, "review_status"], deviation_rows))
-                            details["deviation_review_status"] = {
-                                row["deviation_id"]: row["review_status"] for row in deviation_rows}
-                            if any(row["review_status"] == "requires_review" for row in deviation_rows):
-                                status = "failed"
-                            report = ["# 路线一复核记录", "", f"运行身份为 {record['run_id']}。",
-                                      f"复核状态为 {status}。", "",
-                                      f"完成 {details['reviewed']} 条事件复核，目标为 {details['review_target']} 条。",
-                                      f"冻结交接核对{'通过' if details['handoff_audit_passed'] else '失败'}。", "",
-                                      "待完成项目", "", *(f"- {entry}" for entry in details["pending"])]
-                            atomic_write(stage / "final_reproducibility_report.md",
-                                         ("\n".join(report) + "\n").encode("utf-8"))
-                            for name in ("review_event_recalc", "review_table_totals",
-                                         "missing_exclusion_unknown_summary"):
-                                atomic_write(stage / f"{name}.csv",
-                                             csv_bytes(schema[name]["columns"], result[name]))
-                        if module == "M10" and status != "failed":
-                            from src.M10.scr_plot_figures import export_figures
-                            import pyarrow.parquet as pq
-
-                            figure_sources = {
-                                "sample_flow": result["sample_flow"],
-                                "event_master": pq.read_table(tables["event_master"], columns=[
-                                    "route1_A_eligible", "RT", "delta_SMP", "RR",
-                                    "F_R", "F_R_subtype", "Lag_FR",
-                                ]).to_pylist(),
-                                "cross_product_match_summary": pq.read_table(
-                                    tables["cross_product_match_summary"]).to_pylist(),
-                            }
-                            figures = export_figures(stage / "figures", figure_sources, {
-                                "run_id": record["run_id"],
-                                "product_combo": plan["product_combo"], "variant": plan["variant"],
-                                "study_years": [params["time"]["year_start"], params["time"]["year_end"]],
-                            })
-                            atomic_write(stage / "figures/figure_manifest.json", json_bytes(figures))
                         atomic_write(stage / "run.json", json_bytes({**identity, "module": module, "status": status}))
                         emit(progress, module, "核验输入输出哈希")
                         outputs = [{"path": (stage_dir / path.relative_to(stage)).relative_to(root).as_posix(),
@@ -805,6 +1193,10 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
                                    for path in sorted(stage.rglob("*")) if path.is_file()]
                         for entry in inputs:
                             verify_file(root, entry, digest)
+                        if module in {"M6","M7"}:
+                            from src.M6.scr_method_lock import resolve_rectangle_method_lock
+                            if resolve_rectangle_method_lock(root,plan,params,record["code_hash"])!=record.get("method_lock_audit"):
+                                raise ValueError("发布前主评价方法证据发生变化。")
                         receipt = dict(run_id=record["run_id"], module_id=module, status=status, details=details,
                                        input_files=inputs, output_files=outputs)
                         atomic_write(stage / receipt_path.name, json_bytes(receipt))
@@ -823,12 +1215,13 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
                          status=receipt["status"], runtime=plan.get("runtime"),
                          elapsed_seconds=monotonic() - started)
             atomic_write(logs / module / f"{stamp.replace(':', '-')}.jsonl", json_bytes(event))
+            if module == "M6":
+                for filename in ("lai_exposure_loss_stratum.csv","lai_denoise_gate.csv"):
+                    publish_registered_report(root,stage_dir,output / "tables",filename,receipt,digest)
             if module == "M7":
-                acceptance = stage_dir / "m7_acceptance.md"
-                if acceptance.is_file():
-                    atomic_write(output / "reports" / acceptance.name, acceptance.read_bytes())
+                publish_registered_report(root,stage_dir,output / "reports","m7_acceptance.md",receipt,digest)
                 for filename in route1_reports.values():
-                    atomic_write(output / "tables" / filename, (stage_dir / filename).read_bytes())
+                    publish_registered_report(root,stage_dir,output / "tables",filename,receipt,digest)
             if module == "M8":
                 for name in ("route2_sample_audit.csv", "route2_cif.csv", "route2_model_result.csv",
                              "route2_gate.json", "route2_exit_report.md"):
@@ -836,27 +1229,9 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
                     if source.is_file():
                         category = "tables" if source.suffix == ".csv" else "reports"
                         atomic_write(output / category / name, source.read_bytes())
-            if module == "M10":
-                for name in ("review_event_recalc.csv", "review_table_totals.csv", "review_schema_validation.json",
-                             "review_deviation_audit.csv"):
-                    atomic_write(output / "review" / name, (stage_dir / name).read_bytes())
-                summary = stage_dir / "missing_exclusion_unknown_summary.csv"
-                atomic_write(output / "tables" / summary.name, summary.read_bytes())
-                report = stage_dir / "final_reproducibility_report.md"
-                atomic_write(output / "reports" / report.name, report.read_bytes())
-            if module == "M10" and receipt["status"] != "failed":
-                flow = stage_dir / "sample_flow.csv"
-                atomic_write(output / "tables/sample_flow.csv", flow.read_bytes())
-                figure_dir = stage_dir / "figures"
-                for path in sorted(figure_dir.iterdir()):
-                    atomic_write(output / "figures" / path.name, path.read_bytes())
-                atomic_write(output / "result_manifest.json", json_bytes({
-                    "run_id": record["run_id"], "status": receipt["status"],
-                    "figure_manifest": item(output / "figures/figure_manifest.json"),
-                    "module_receipts": [item(path) for path in sorted(destination.glob("M*/module_io.json"))
-                                        if path.parent.name in plan["modules"] and path.parent.name != "M8"],
-                }))
             state = receipt["status"]
+            if module == "M9":
+                publish_registered_report(root, stage_dir, output / "tables", "q3_cross_product.csv", receipt, digest)
             emit(progress, module, "模块结束",
                  state="reused" if reused and state in {"passed", "descriptive_only"} else state)
     return {**plan, "run_id": record["run_id"], "module_status": statuses, "downstream": str(destination), "m1_reports": upstream["m1_reports"]}

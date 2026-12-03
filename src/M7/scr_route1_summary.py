@@ -109,7 +109,7 @@ def summarize_lags(events):
     return result
 
 
-def audit_model_samples(events, exposures, risk):
+def audit_model_samples(events, exposures, risk, *, include_lai=True):
     """按结局和完整案例口径核对 Q2／Q3 候选样本及 LAI 暴露簇。"""
     by_episode = {row["episode_id"]: row for row in exposures}
     if len(by_episode) != len(exposures) or set(by_episode) != {event["episode_id"] for event in events}:
@@ -132,6 +132,8 @@ def audit_model_samples(events, exposures, risk):
                     max_cluster_size=max(clusters.values(), default=0) if model in ("L", "I") else None)
 
     result = {"q2_fr": counts(fr), "q2_pre_sync": counts(contrast)}
+    if not include_lai:
+        return result
     recovery = {episode: episode in recovered for episode in entered}
     for outcome, sample in (("recovery", recovery), ("fr", fr)):
         for model in ("L", "D", "I"):

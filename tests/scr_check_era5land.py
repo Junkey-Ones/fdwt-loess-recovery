@@ -74,7 +74,43 @@ def write_native(path, fields, start, count):
                 variable[:] = (sign * step / 24000)[:, None, None]
 
 
-@pytest.mark.parametrize("native_support,variant", [(False, "main"), (True, "lai_four_of_five")])
+def test_m2_polygon_filters_daily_and_pentad_values_consistently(tmp_path,monkeypatch):
+    """微型原生网格中排除无交叠格点，日表、候表与格点编号一一对应。"""
+    import shapely
+    import workflow.runtime as runtime
+    import src.M2.scr_prepare_era5land as m2
+
+    params=runner.load_config(runner.DEFAULT_CONFIG)
+    params["time"].update(year_start=2020,year_end=2020)
+    params["clim"]["base_window"]=[2020,2020]
+    params["covariates"]["climate_years"]=[2020,2020]
+    entries=list(expected_files(params["native_era5land"],2020,2020))
+    first,_,fields,start,_=entries[0]
+    write_native(tmp_path/first,fields,start,1)
+    def sample(task):
+        year,month=task[:2]
+        start=date(year,month,1);stop=date(year+(month==12),month%12+1,1)
+        daily=np.broadcast_to(np.array([[1.,2.],[3.,4.]]),((stop-start).days,2,2)).copy()
+        return {name:daily.copy() for name in (*m2.STATE,*m2.FLUX,"sm_l1_mm","sm_l2_mm","sm_l3_mm")}
+    monkeypatch.setattr(m2,"monthly_values",sample)
+    monkeypatch.setattr(runtime,"ordered_tasks",lambda fn,tasks,*a,**k:(fn(task) for task in tasks))
+    schema=runner.load_config(runner.DEFAULT_CONFIG.parent/'schema_registry.yaml')["tables"]
+    destination=tmp_path/'result';destination.mkdir()
+    region=shapely.geometry.mapping(shapely.box(103,34,103.05,34.1))
+    m2.prepare_era5land(tmp_path,destination,params,[103,34,103.1,34.1],schema,lambda *a:None,
+                        {"effective":{"workers":1}},study_geometry=region)
+    grid=pq.read_table(destination/'grid_manifest.parquet').to_pylist()
+    day=pq.read_table(destination/'grid_day_era5land.parquet').to_pylist()
+    pentad=pq.read_table(destination/'grid_pentad_base_era5land.parquet').to_pylist()
+    assert [r["grid_id"] for r in grid]==["g000001","g000003"]
+    assert {r["grid_id"] for r in day}=={r["grid_id"] for r in pentad}=={"g000001","g000003"}
+    assert len(day)==366*2 and len(pentad)==73*2
+    assert [(r["grid_id"],r["p_mm"]) for r in day[:2]]==[("g000001",1.),("g000003",3.)]
+    flow=pq.read_table(destination/'study_area_sample_flow.parquet').to_pylist()[0]
+    assert (flow["n_grid_before"],flow["n_grid_after"],flow["n_grid_excluded"])==(4,2,2)
+
+
+@pytest.mark.parametrize("native_support,variant", [(False, "main"), (True, "fixed_season")])
 def test_m0_m1_m2_handoff(tmp_path, monkeypatch, native_support, variant):
     """验证合成闰年贯通、E3/E4 数值、Parquet 键与原始哈希阻断。"""
     # 后台实数据验收可能改变可用内存；此测试验证同资源签名的历史复用。
@@ -120,8 +156,14 @@ def test_m0_m1_m2_handoff(tmp_path, monkeypatch, native_support, variant):
                                     ("instant", "accumulated", "runoff_components", "terminal")}),
                      encoding="utf-8")
     options = {"config_path": config_path, "run_alias": "2026-11-10_合成验证", "variant": variant}
+    # 合成链只提供基础 LAI 交接，显式运行无降噪基线；续跑应自动沿用冻结设置。
+    options["lai_validation"] = False
     assert runner.run_module("M0", freeze=True, **options)["m0_audit"]["formal_freeze_written"]
-    mismatch = {**options, "variant": "main" if variant == "lai_four_of_five" else "lai_four_of_five"}
+    resumed_plan = runner.run_module("M2", dry_run=True, **{k:v for k,v in options.items() if k != "lai_validation"})
+    assert resumed_plan["lai_selection"] == {"candidate": "none", "validation": False}
+    with pytest.raises(ValueError, match="深层水主分析|同一冻结别名"):
+        runner.run_module("M2", dry_run=True, **{**options, "lai_validation": True})
+    mismatch = {**options, "variant": "main" if variant == "fixed_season" else "fixed_season"}
     with pytest.raises(ValueError, match="冻结身份与请求不匹配"):
         runner.run_module("M2", **mismatch)
     from types import SimpleNamespace
@@ -212,13 +254,9 @@ def test_m0_m1_m2_handoff(tmp_path, monkeypatch, native_support, variant):
     for name, rows in old_m3.items():
         actual = pq.read_table(Path(route1["downstream"]) / "M3" / f"{name}.parquet")
         assert actual.to_pylist() == [{column: row.get(column) for column in actual.column_names} for row in rows]
-    assert route1["module_status"]["M10"] == "descriptive_only"
-    figures = tmp_path / "outputs" / options["run_alias"] / "figures"
-    figure_manifest = json.loads((figures / "figure_manifest.json").read_bytes())
-    review = figures.parent / "review"
-    assert all(row["passed"] for row in json.loads((review / "review_schema_validation.json").read_bytes()).values())
-    assert (review / "review_table_totals.csv").is_file()
-    assert len(figure_manifest) == 7 and all(item["status"] == "omitted" for item in figure_manifest)
+    assert route1["module_status"]["M9"] == "descriptive_only"
+    outputs = tmp_path / "outputs" / options["run_alias"]
+    assert not (outputs / "figures/figure_manifest.json").exists()
     assert "M8" not in route1["module_status"]
     if not native_support:
         # 分别从早期和后期连续交接接力，检查重新计算范围。
@@ -253,16 +291,15 @@ def test_m0_m1_m2_handoff(tmp_path, monkeypatch, native_support, variant):
     inherited_root = Path(replay["downstream"])
     assert (inherited_root / "M7/module_io.json").is_file()
     assert not (inherited_root / "M6").exists()
-    wrong_variant = {**inherited, "variant": "main" if variant == "lai_four_of_five" else "lai_four_of_five"}
+    wrong_variant = {**inherited, "variant": "main" if variant == "fixed_season" else "fixed_season"}
     with pytest.raises(ValueError, match="冻结身份与请求不匹配"):
         runner.run_module("M7", **wrong_variant)
-    with pytest.raises(ValueError, match="仅支持续跑至M7"):
-        runner.run_module("full", **inherited)
+    assert runner.run_module("full", **inherited)["module_status"]["M9"] == "descriptive_only"
     full = runner.run_module("full", **options)
     assert full["module_status"]["M8"] == "exited"
-    assert (figures.parent / "reports/route2_exit_report.md").is_file()
-    assert (figures.parent / "tables/route2_sample_audit.csv").is_file()
-    assert full["module_status"]["M10"] == "descriptive_only"
+    assert (outputs / "reports/route2_exit_report.md").is_file()
+    assert (outputs / "tables/route2_sample_audit.csv").is_file()
+    assert full["module_status"]["M9"] == "descriptive_only"
     if native_support:
         assert len(calls) == 1
         native_file.write_bytes(b"changed")

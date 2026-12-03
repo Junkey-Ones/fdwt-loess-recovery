@@ -1,4 +1,4 @@
-"""合成序列验证 M3–M10 的关键计算边界。
+"""合成序列验证 M3–M9 的关键计算边界。
 作者：Codex。版本：v0.1.0。输入：冻结配置及合成序列。
 输出：pytest 验证结果。运行：python -m pytest tests/scr_check_downstream.py。
 """
@@ -20,7 +20,6 @@ from src.M8.scr_describe_exits import cumulative_incidence, sample_audit
 from src.M8.scr_fit_cause_specific import fit_cause_specific
 from src.M8.scr_encode_exits import encode_exits
 from src.M9.scr_match_events import match_grid_events
-from src.M10.scr_review_results import review_events
 from workflow.run_module import DEFAULT_CONFIG, load_config
 
 
@@ -51,13 +50,8 @@ def test_event_outcomes_and_review(params):
     assert event["F_R_subtype"] == "sync"
     assert len(rain) == 1
     assert {row["branch"] for row in branches} == {"F_R", "F_Z"}
-    assert review_events(master, rows, params)[0]["passed"]
     lag_fr, offset, lag_p = summarize_lags([event, {**event, "route1_A_eligible": False}])
     assert (lag_fr["n_event"], lag_fr["median"], offset["median"], lag_p["n_event"]) == (1, 2, 0, 2)
-    altered = {**event, "t_w_R": 7, "Lag_FR": 3, "Offset_FR": 1, "F_R_subtype": "post"}
-    assert "F_R 判定或首个降水候" in review_events([altered], rows, params)[0]["issues"]
-    incomplete = [row for row in rows if row["t_abs"] != 7]
-    assert "F_R 判定或首个降水候" in review_events(master, incomplete, params)[0]["issues"]
     assert [row["recovery_event"] for row in recovery_risk(master, rows, params)] == [False, True]
 
 
@@ -150,6 +144,108 @@ def test_m7_reads_nonempty_grid_handoffs(tmp_path, params):
     assert details["model_candidate_samples"]["q2_fr"]["n_event"] == 1
 
 
+def test_rectangle_m6_passes_frozen_lock_to_sensitivity_validation(tmp_path,params,monkeypatch):
+    """M6调度保留M0核验的方法锁，不把矩形数据当作主评价。"""
+    import pyarrow.parquet as pq
+    import src.M6.scr_validate_denoise as validation
+    from workflow.run_downstream import compute_module
+    params["lai"]["denoise"]["method"]="whittaker"
+    params["lai"]["denoise_validation"]["enabled"]=True
+    tables={}
+    tables["grid_day_era5land"]=tmp_path/'days.parquet'
+    pq.write_table(pa.Table.from_pylist([dict(grid_id="x",date=date(2003,1,1),p_mm=1.,t2m_c=10.)]),tables["grid_day_era5land"])
+    tables["event_master"]=tmp_path/'events.parquet'
+    pq.write_table(pa.table({"grid_id":pa.array([],type=pa.string())}),tables["event_master"])
+    evidence=dict(primary_run_id="primary",candidate="whittaker_10",valid_years_required=5)
+    seen=[]
+    def fake(series,current_params,*,study_area,method_lock_evidence,original_eligibility,sample_manifest,report=None):
+        seen.append((study_area,method_lock_evidence,sample_manifest))
+        return [],[dict(candidate="whittaker_10",valid_years_required=5,split="holdout",phase="evaluation",
+                        release_status="rectangle_sensitivity_only")]
+    monkeypatch.setattr(validation,"run_blind_validation",fake)
+    plan=dict(variant="main",study_area="rectangle",method_lock_audit=evidence)
+    with pytest.raises(ValueError,match="缺少独立源像元清单"):
+        compute_module("M6",tables,{},params,plan,{})
+    supplements={}
+    for name in ("lai_validation_series","lai_validation_manifest"):
+        supplements[name]=tmp_path/f"{name}.parquet"
+        pq.write_table(pa.table({"sample_id":pa.array([],type=pa.string())}),supplements[name])
+    supplements["lai_quality_audit"]=tmp_path/"quality.parquet"
+    pq.write_table(pa.table({"stddev_area_slot_histogram":pa.array([None],type=pa.string())}),supplements["lai_quality_audit"])
+    result,_,details=compute_module("M6",tables,supplements,params,plan,{})
+    assert seen==[("rectangle",evidence,[])]
+    assert result["lai_denoise_gate"][0]["release_status"]=="rectangle_sensitivity_only"
+    availability=details["lai_quality_diagnostic_availability"]
+    assert availability["source_supplied"] and availability["source_row_count"]==1
+    assert availability["non_null_rows"]["stddev_area_slot_histogram"]==0
+    assert "stddev_special_area_slot_histogram" in availability["missing_source_fields"]
+    assert availability["non_null_rows"]["stddev_special_area_slot_histogram"] is None
+
+
+def test_same_area_m6_reuses_locked_validation_without_recomputing(tmp_path,params,monkeypatch):
+    import pyarrow.parquet as pq
+    import src.M6.scr_validate_denoise as validation
+    import src.M6.scr_method_lock as method_lock
+    from workflow.run_downstream import compute_module
+    params["lai"]["denoise"]["method"]="whittaker"
+    params["lai"]["denoise_validation"]["enabled"]=True
+    params["lai"]["method_lock"]=dict(source_alias="source",source_run_id="primary",gate_sha256="gate")
+    evidence=dict(source_alias="source",primary_run_id="primary",gate_sha256="gate")
+    tables={"grid_day_era5land":tmp_path/"days.parquet","event_master":tmp_path/"events.parquet"}
+    pq.write_table(pa.Table.from_pylist([dict(grid_id="x",date=date(2003,1,1),p_mm=1.,t2m_c=10.)]),tables["grid_day_era5land"])
+    pq.write_table(pa.table({"grid_id":pa.array([],type=pa.string())}),tables["event_master"])
+    supplements={}
+    for name in ("lai_validation_series","lai_validation_manifest"):
+        supplements[name]=tmp_path/f"{name}.parquet"
+        pq.write_table(pa.table({"sample_id":pa.array([],type=pa.string())}),supplements[name])
+    def forbidden(*a,**k):raise AssertionError("同区域复用不应重新执行留出验证")
+    monkeypatch.setattr(validation,"run_blind_validation",forbidden)
+    monkeypatch.setattr(method_lock,"load_reusable_validation",lambda *a,**k:([],[dict(candidate="whittaker_10")],{"source_alias":"source"}))
+    plan=dict(variant="main",study_area="loess_plateau",method_lock_audit=evidence)
+    result,_,details=compute_module("M6",tables,supplements,params,plan,{},project_root=tmp_path)
+    assert result["lai_denoise_gate"][0]["candidate"]=="whittaker_10"
+    assert details["lai_validation_reuse"]["source_alias"]=="source"
+
+
+def test_rectangle_m7_requires_locked_method_and_keeps_local_gate_exploratory(tmp_path,params,monkeypatch):
+    """矩形M7使用主方法锁，而不是把本地敏感性门当成主评价通过。"""
+    import pyarrow.parquet as pq
+    import src.M7.scr_denoise_comparison as comparison
+    from workflow.run_downstream import compute_module
+
+    params["lai"]["denoise"]["method"]="whittaker"
+    params["lai"]["denoise_validation"]["enabled"]=True
+    params["route1"]["model_sensitivities"]=[v for v in params["route1"]["model_sensitivities"]
+                                              if v not in params["sensitivity"]["block_km"]]
+    rows=synthetic_series();events,_=detect_events(rows,params);master,_,_,_=derive_outcomes(events,rows,params)
+    master[0].pop("route1_FR_eligible")
+    exposure=dict(episode_id=master[0]["episode_id"],exposure_complete_L=False,
+                  exposure_complete_D=False,exposure_complete_I=False)
+    sources={"grid_pentad":list(reversed(rows)),"event_master":master,
+             "grid_manifest":[dict(grid_id="x",block_id="b")],
+             "superblock_membership":[dict(block_id="b",superblock_id="b")],
+             "event_exposure":[exposure],"event_exposure_baseline":[exposure],
+             "lai_denoise_gate":[dict(candidate="whittaker_10",valid_years_required=5,
+                                      split="holdout",phase="evaluation",release_status="rectangle_sensitivity_only")]}
+    tables={}
+    for name,records in sources.items():
+        tables[name]=tmp_path/f"{name}.parquet";pq.write_table(pa.Table.from_pylist(records),tables[name])
+    seen=[]
+    def compare(*args,**kwargs):
+        seen.append((args[1],args[2]))
+        return [],{"n_event":0}
+    monkeypatch.setattr(comparison,"compare",compare)
+    matrix=load_config(DEFAULT_CONFIG.parent/"specification_matrix.yaml")
+    plan=dict(study_area="rectangle",variant="main")
+    with pytest.raises(ValueError,match="尚未通过"):
+        compute_module("M7",tables,{},params,plan,matrix)
+    plan["method_lock_audit"]=dict(primary_run_id="primary",candidate="whittaker_10",valid_years_required=5)
+    result,_,details=compute_module("M7",tables,{},params,plan,matrix)
+    assert len(seen)==1 and details["denoise_common_sample"]["n_event"]==0
+    assert result["route1_denoise_sample_summary"][0]["n_event"]==0
+    assert result["route1_denoise_sample_summary"][0]["land_cover_counts"]=="{}"
+
+
 def test_route1_q2_q3_models(params):
     """有支撑时拟合全部主模型，并复核边际预测和校正家族。"""
     import numpy as np
@@ -181,6 +277,7 @@ def test_route1_q2_q3_models(params):
                 break
     blocks = {str(i): f"b{i}" for i in range(30)}
     result = fit_route1_models(events, exposure, risk, blocks, {}, params, {})
+    assert "fixed_lai_marginal" not in result  # 内部对照不得混入未登记的正式产物。
     assert len(result["model_fit_manifest"]) == 9
     assert all(row["convergence_status"] in ("fitted", "point_estimate") for row in result["model_fit_manifest"])
     tests = [row for row in result["model_result"] if row.get("test_id")]
@@ -260,6 +357,48 @@ def test_lai_four_of_five_uses_actual_years_and_preserves_gates(params):
     complete, _ = link_exposures(master, rows, vegetation, covariates, params, variant="lai_four_of_five")
     assert complete[0]["LAI_n_valid_years"] == 5 and complete[0]["LAI_full_window"]
     assert complete[0]["LAI_base"] == 3
+
+
+@pytest.mark.parametrize("method",["none","whittaker","local_sg"])
+@pytest.mark.parametrize("variant",["main","lai_four_of_five"])
+def test_candidate_future_years_cannot_change_event_exposure(params,method,variant):
+    """同一事件的当年及未来LAI不进入事件前五年，无论是否开启降噪。"""
+    from src.M6.scr_denoise_lai import method_identity
+    params["lai"]["denoise"]["method"]=method
+    rows=synthetic_series(); events,_=detect_events(rows,params)
+    master,_,_,_=derive_outcomes(events,rows,params)
+    master[0].update(land_cover="forest",active_window=30)
+    covariates={"x":dict.fromkeys(params["covariates"]["core"],1.0)}
+    identity=method_identity(params)
+    vegetation=[dict(grid_id="x",year=year,vegetation_product="mcd15a3h",phenology_mode="dynamic",
+        vegetation_annual_mean=float(year-2002),annual_valid=True,temporal_coverage=.8,spatial_coverage=.8,
+        mask_version=params["lai"]["mask_version"],qc_version=params["lai"]["qc_version"],
+        denoise_status="passed",**identity) for year in range(2003,2010)]
+    baseline,_=link_exposures(master,rows,vegetation,covariates,params,variant=variant)
+    modified=[dict(row,vegetation_annual_mean=99.) if row["year"]>=2008 else dict(row) for row in vegetation]
+    changed,_=link_exposures(master,rows,modified,covariates,params,variant=variant)
+    for field in ("LAI_base","LAI_trend","LAI_valid_years","LAI_n_valid_years","LAI_exposure_cluster"):
+        assert changed[0][field]==baseline[0][field]
+
+
+def test_failed_candidate_does_not_use_four_of_five_as_fallback(params):
+    """原始五年合格但某年降噪失败时，不能将其当作原始缺年来绕过失败。"""
+    from src.M6.scr_denoise_lai import method_identity
+    params["lai"]["denoise"]["method"]="whittaker"
+    rows=synthetic_series(); events,_=detect_events(rows,params)
+    master,_,_,_=derive_outcomes(events,rows,params)
+    master[0].update(land_cover="forest",active_window=30)
+    covariates={"x":dict.fromkeys(params["covariates"]["core"],1.0)}
+    identity=method_identity(params)
+    vegetation=[dict(grid_id="x",year=year,vegetation_product="mcd15a3h",phenology_mode="dynamic",
+        vegetation_annual_mean=None if year==2005 else float(year-2002),annual_valid=True,
+        temporal_coverage=.8,spatial_coverage=.8,mask_version=params["lai"]["mask_version"],
+        qc_version=params["lai"]["qc_version"],denoise_status="failed" if year==2005 else "passed",**identity)
+        for year in range(2003,2008)]
+    result,_=link_exposures(master,rows,vegetation,covariates,params,variant="lai_four_of_five")
+    assert result[0]["LAI_n_valid_years"]==5 and result[0]["LAI_window_eligible"]
+    assert result[0]["LAI_base"] is None and result[0]["LAI_trend"] is None
+    assert not result[0]["exposure_complete_L"] and result[0]["LAI_missing_reason"]=="有效年内降噪失败"
 
 
 def test_registered_lai_menu_options():
@@ -350,18 +489,6 @@ def test_q1_trend_threshold_and_holm(params):
     assert trend_estimates(short, params, minimum_years=20)[0]["status"] == "insufficient_years"
 
 
-def test_review_flags_inconsistent_censoring(params):
-    """识别误标为条件 A 的右删失事件。"""
-    rows = synthetic_series()
-    rows[5]["smp"] = 20
-    rows[6]["smp"] = None
-    events, _ = detect_events(rows, params)
-    master, _, _, _ = derive_outcomes(events, rows, params)
-    master[0]["route1_A_eligible"] = True
-    reviewed = review_events(master, rows, params)
-    assert not reviewed[0]["passed"]
-
-
 def test_recovery_cloglog_time_baseline(params):
     """用已知风险拟合分组二项模型并检查无支撑时的输出。"""
     import numpy as np
@@ -428,3 +555,21 @@ def test_m6_native_lai_leap_year_overlap_and_missing_pixels():
     np.testing.assert_array_equal(days, [6, 2, 0])
     np.testing.assert_array_equal(counts, [1, 1, 0])
     assert observed == [72]
+
+
+def test_report_publication_requires_registered_unchanged_file(tmp_path):
+    from hashlib import sha256
+    from workflow.run_downstream import publish_registered_report
+
+    root=tmp_path.resolve();stage=root/"frozen";output=root/"tables"
+    stage.mkdir();source=stage/"report.csv";source.write_bytes(b"old report")
+    digest=lambda path:sha256(path.read_bytes()).hexdigest()
+    empty={"output_files":[]}
+    assert not publish_registered_report(root,stage,output,"report.csv",empty,digest)
+    assert not (output/"report.csv").exists()
+    entry={"path":"frozen/report.csv","sha256":digest(source)}
+    assert publish_registered_report(root,stage,output,"report.csv",{"output_files":[entry]},digest)
+    assert (output/"report.csv").read_bytes()==b"old report"
+    source.write_bytes(b"changed")
+    with pytest.raises(ValueError,match="哈希不符"):
+        publish_registered_report(root,stage,output,"report.csv",{"output_files":[entry]},digest)

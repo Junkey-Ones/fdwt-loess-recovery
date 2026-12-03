@@ -24,7 +24,7 @@ def test_route1_is_independent():
     dag = load_config(ROOT / "workflow" / "dag.yaml")
     route1 = plan_modules(dag, dag["targets"]["route1"])
     full = plan_modules(dag, dag["targets"]["full"])
-    assert route1 == [f"M{index}" for index in range(11) if index != 8]
+    assert route1 == [f"M{index}" for index in range(10) if index != 8]
     assert full.index("M8") < full.index("M9")
     assert full.index("M6") < full.index("M8")
 
@@ -39,7 +39,7 @@ def test_invalid_alias(alias):
 def test_preview_and_production_are_distinct():
     """计划可验证，科学模块缺失时生产请求必须失败。"""
     alias = "2026-11-10_架构验收"
-    assert run_module("route1", run_alias=alias, dry_run=True)["modules"][-1] == "M10"
+    assert run_module("route1", run_alias=alias, dry_run=True)["modules"][-1] == "M9"
     with pytest.raises(ValueError, match="正式冻结 M0"):
         run_module("route1", run_alias=alias)
     with pytest.raises(ValueError, match="禁止覆盖"):
@@ -280,7 +280,7 @@ def test_plain_file_change_emits_without_stage_change():
 def test_back_returns_to_previous_question_within_group(monkeypatch):
     """从方案选择退回产品选择，而不是跳出整组。"""
     from workflow.run_module import wizard
-    answers = "1\n2026-11-11_向导退回\n1\n返回\n2\n1\n1\n1\n"
+    answers = "1\n2026-11-11_向导退回\n1\n返回\n2\n1\n1\n1\n1\n"
     monkeypatch.setattr(terminal_panel.sys, "stdin", StringIO(answers))
     with terminal_panel.WizardPanel("测试", "plain") as panel:
         result = wizard(Namespace(config_path=DEFAULT_CONFIG), panel)
@@ -347,3 +347,27 @@ def test_windows_menu_shortcuts(monkeypatch, key, exception):
         with pytest.raises(exception):
             panel.menu("选择", (("a", "选项", "说明"),), "a")
     assert "Ctrl+B" in output.getvalue() and "Ctrl+Q" in output.getvalue()
+
+
+def test_panel_selection_and_slow_batches():
+    """验证仅候选验证、关闭分支和跨窗口慢批次估时。"""
+    from workflow.progress import RunProgress, emit
+
+    plan = run_module("M7", run_alias="2026-12-02_面板预检", dry_run=True,
+                      lai_candidate="none", lai_validation=True)
+    assert plan["steps"]["M6"]["验证降噪候选"] == "waiting"
+    assert plan["steps"]["M7"]["降噪共同样本对照"] == "disabled"
+    now = [0]
+    meter = RunProgress(clock=lambda: now[0])
+    meter.steps = plan["steps"]
+    emit(meter, "M7", "构建模型风险集")
+    emit(meter, "M7", "拟合主模型与空间自举")
+    emit(meter, "M7", "空间块自举", "模型A · 成功1次", done=1, total=5, unit="次")
+    now[0] = 60
+    emit(meter, "M7", "空间块自举", "模型A · 成功2次", done=2, total=5, unit="次")
+    snap = meter.snapshot()
+    assert snap["eta"] == 180 and snap["steps"]["构建模型风险集"] == "passed"
+    emit(meter, "M7", "空间块自举", "模型B · 成功1次", done=1, total=5, unit="次")
+    assert meter.snapshot()["eta"] is None
+    meter.finish("interrupted")
+    assert meter.snapshot()["steps"]["拟合主模型与空间自举"] == "interrupted"

@@ -71,6 +71,7 @@ class TerminalPanel:
         self.stream = stream
         self.interactive = interactive
         self.restore = self.live = None
+        self.step_page = None
 
     def write(self, text):
         self.stream.write(text)
@@ -155,6 +156,8 @@ class TerminalPanel:
             if snapshot["speed"] is not None:
                 rate_scale = 1 / scale if scale != 1 else 60
                 task += f" · {snapshot['speed'] * rate_scale:.1f} {unit}/{'秒' if scale != 1 else '分'}"
+        if event.unit and event.done and event.state == "running" and not terminal:
+            task += f" · 最近进展 {duration(snapshot['since_advance'])}前"
         if snapshot["stale"] >= 30 and not terminal and event.state == "running":
             silence = f"距上次上报 {duration(snapshot['stale'])}"
             if event.module == "M6":
@@ -162,9 +165,32 @@ class TerminalPanel:
             task = " · ".join(filter(None, (task, silence)))
         final = LABELS.get(terminal, "")
         file_line = f"{event.operation}  {event.path}" if event.path else ""
-        lines = (final, stage, event.detail, file_line, progress, task, elapsed, eta)
+        steps = snapshot.get("steps", {})
+        counted = [state for state in steps.values() if state not in {"disabled", "unneeded"}]
+        completed_steps = sum(state in TERMINAL for state in counted)
+        module_line = f"模块步骤 {completed_steps}/{len(counted)}" if counted else ""
+        module_eta = snapshot["module_eta"]
+        module_fraction = None
+        if module_eta is not None and module_eta + snapshot["module_elapsed"] > 0:
+            module_fraction = snapshot["module_elapsed"] / (module_eta + snapshot["module_elapsed"])
+            module_line += f" · 模块约 {module_fraction:.0%}"
+        if snapshot["fraction"] is not None:
+            task += f" · {snapshot['fraction']:.0%}"
+        step_eta = "当前步骤剩余 " + duration(snapshot["eta"])
+        if snapshot.get("eta_range"):
+            low, high = snapshot["eta_range"]
+            if round(high) > round(low):
+                step_eta += f" · 近期批次约 {duration(low)} 至 {duration(high)}"
+        if snapshot.get("eta_basis"):
+            step_eta += f"（{snapshot['eta_basis']}）"
+        checklist = "  ".join(f"{LABELS.get(state, state)}·{name}" for name, state in steps.items())
+        lines = (module_line, step_eta, final, stage, event.detail, file_line, progress, task, elapsed, eta)
         if self.live is None:
             self.write(" · ".join(filter(None, lines)) + "\n")
+            identity = (event.module, tuple(steps.values()))
+            if steps and getattr(self, "_last_steps", None) != identity:
+                self.write(checklist + "\n")
+                self._last_steps = identity
             return
 
         def component(module, name):
@@ -190,6 +216,14 @@ class TerminalPanel:
                 rows.append(progress_bar(overall))
             if line and line == task and snapshot["fraction"] is not None:
                 rows.append(progress_bar(snapshot["fraction"]))
+        if module_line:
+            rows.append(Text(module_line))
+        if module_fraction is not None:
+            rows.append(progress_bar(module_fraction))
+        elif counted:
+            rows.append(progress_bar(completed_steps / len(counted)))
+        if event.state == "running":
+            rows.append(Text(step_eta))
         colors = {"passed": "green", "reused": "cyan", "failed": "red", "interrupted": "red", "running": "yellow"}
         states = Group(Text("模块状态", style="bold"), *(
             Text(f"{module}  {LABELS.get(state, state)}", style=colors.get(state, "dim"))
@@ -202,7 +236,28 @@ class TerminalPanel:
         elif view == "2":
             body = Columns([overview, states], equal=True, expand=True) if width >= 100 else Group(overview, states)
         else:
+            page_size = max(2, self.live.console.height - (6 if width >= 100 else len(rows) + 8))
+            names = list(steps)
+            active = next((i for i, name in enumerate(names) if steps[name] == "running"), 0)
+            pages = max(1, (len(names) + page_size - 1) // page_size)
+            page = active // page_size if self.step_page is None else self.step_page % pages
+            title = "当前模块全部步骤" + (f"  {page+1}/{pages} 页 · [ ] 翻页" if pages > 1 else "")
+            checklist_rows = []
+            for name in names[page*page_size:(page+1)*page_size]:
+                state = steps[name]
+                seconds = snapshot.get("step_times", {}).get(name)
+                timing = "  " + duration(seconds) if seconds is not None else ""
+                checklist_rows.append(Text(f"{LABELS.get(state, state)}  {name}{timing}", style=colors.get(state, "dim")))
+            self.visible_step_page = page
+            listing = Group(Text(title, style="bold"), *checklist_rows)
             body = overview
+            if steps and width >= 100:
+                body = Table.grid(expand=True, padding=(0, 1))
+                body.add_column(ratio=1)
+                body.add_column(ratio=1)
+                body.add_row(overview, listing)
+            elif steps:
+                body = Group(overview, listing)
         self.live.update(Panel(body, title="黄土高原 FD-WT", title_align="left", border_style="bright_blue",
                                subtitle="1 当前工作 · 2 模块总览 · ? 帮助 · Ctrl+C 中断"), refresh=True)
 
@@ -479,7 +534,10 @@ class LiveStatus:
             key = keyboard.getwch()
             if key in ("\x00", "\xe0"):
                 keyboard.getwch()
+            elif key in ("[", "]"):
+                self.panel.step_page = getattr(self.panel, "visible_step_page", 0) + (1 if key == "]" else -1)
             elif key in ("1", "2", "?"):
+                self.panel.step_page = None
                 self.view = key
 
     def close(self):

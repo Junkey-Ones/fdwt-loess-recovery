@@ -32,6 +32,15 @@ Thumbs.db
 .DS_Store
 *.tmp
 
+# notebooks 审计中间大数据（可重建，不入库）
+/notebooks/**/checkpoint_*.parquet
+/notebooks/**/*.parquet
+/notebooks/**/annual_paired.csv
+/notebooks/**/candidate_exposures.csv
+/notebooks/**/same_window_qc_changes.csv
+visualizations/
+tmp_mcp_f6/
+
 # 本机凭据与环境覆盖
 .env
 .env.*
@@ -40,3 +49,4 @@ Thumbs.db
 .netrc
 _netrc
 /metadata/local/
+/.local/

@@ -44,15 +44,35 @@ def frozen_context(root, plan, config_path, params, digest, *, historical=False)
         raise ValueError("请先使用同一别名正式冻结 M0。")
     record_path = output / "protocol_freeze.json"
     record = json.loads(record_path.read_bytes())
+    if plan.get("study_area", "rectangle") != record.get("study_area", "rectangle"):
+        raise ValueError("研究区与M0冻结不匹配，禁止跨研究区续跑或继承。")
+    if "lai_selection" in record:
+        from .panel_steps import lai_selection
+        if lai_selection(params) != record["lai_selection"]:
+            raise ValueError("LAI 方案与 M0 冻结不匹配。")
+    area_record = record.get("study_area_audit", {})
+    if record.get("study_area", "rectangle") != "rectangle":
+        if not area_record.get("formal_release") or not area_record.get("geometry"):
+            raise ValueError("黄土高原边界尚未正式验收。")
+        if not historical:
+            for path, expected in area_record["external_input_sha256"].items():
+                if digest(root / path) != expected:
+                    raise ValueError("研究区原始边界已变化，请使用新别名重新冻结。")
     receipt = json.loads((logs / "module_io_M0.json").read_bytes())
     identity = json.loads((output / "run.json").read_bytes())
     keys = ("run_id", "params_hash", "code_hash")
+    expected_outputs = [{"path": record_path.relative_to(root).as_posix(), "sha256": digest(record_path)}]
+    if record.get("study_area_file"):
+        area_dir = root / params["output"]["frozen"] / "study_area" / alias
+        if record["study_area_file"] != (area_dir / "study_area.gpkg").relative_to(root).as_posix():
+            raise ValueError("研究区冻结文件路径不匹配。")
+        expected_outputs.extend({"path":path.relative_to(root).as_posix(),"sha256":digest(path)}
+                                for path in (area_dir / "study_area.gpkg",area_dir / "run.json"))
     if (receipt["status"] != "passed" or rows[0]["run_id"] != record["run_id"]
             or any(receipt[key] != record[key] or identity[key] != record[key] for key in keys)
             or plan["run_id"] not in (None, record["run_id"])
             or any(plan[key] != record[key] for key in ("product_combo", "variant"))
-            or receipt["output_files"] != [{"path": record_path.relative_to(root).as_posix(),
-                                           "sha256": digest(record_path)}]):
+            or receipt["output_files"] != expected_outputs):
         raise ValueError("M0 冻结身份与请求不匹配。")
     config_key = Path(config_path).resolve().relative_to(root).as_posix()
     if config_key not in record["input_sha256"]:
@@ -72,12 +92,18 @@ def frozen_context(root, plan, config_path, params, digest, *, historical=False)
     if (files != record["code_files"] or commit != record["git_commit"]
             or sha256(json_bytes({"files": files, "git_commit": commit})).hexdigest() != record["code_hash"]):
         raise ValueError("代码身份已变化，请使用新别名重新冻结。")
-    with (root / "metadata/study_area_manifest.csv").open(encoding="utf-8-sig", newline="") as source:
-        accepted = [row for row in csv.DictReader(source) if row["acceptance_status"] == "accepted"]
+    from src.M6.scr_method_lock import resolve_rectangle_method_lock
+    if resolve_rectangle_method_lock(root,plan,params,record["code_hash"])!=record.get("method_lock_audit"):
+        raise ValueError("主评价方法证据与M0冻结不一致。")
+    if area_record:
+        return record, identity, output, logs, area_record["bbox"]
+    manifest = record["input_snapshot"]["metadata/study_area_manifest.csv"]
+    accepted = [row for row in csv.DictReader(StringIO(manifest))
+                if row["acceptance_status"] == "accepted" and row["boundary_id"] == "loess_rectangle_v2"]
     if len(accepted) != 1:
         raise ValueError("当前实现需要唯一放行的矩形研究区。")
     boundary = accepted[0]
-    geometry = json.loads((root / boundary["file_name"]).read_bytes())
+    geometry = json.loads(record["input_snapshot"][boundary["file_name"]])
     bbox = json.loads(boundary["bbox"])
     west, south, east, north = bbox
     expected = {(west, south), (west, north), (east, south), (east, north)}
@@ -242,7 +268,8 @@ def run_era5land(root, plan, config_path, params, load_config, progress):
                         stage = Path(temporary) / "stage"
                         stage.mkdir()
                         emit(progress, "M2", "日候归并")
-                        prepare_era5land(root, stage, params, bbox, schema, progress, plan.get("runtime"))
+                        prepare_era5land(root, stage, params, bbox, schema, progress, plan.get("runtime"),
+                                        study_geometry=record.get("study_area_audit", {}).get("geometry"))
                         verify_raw("复核原始输入")
                         emit(progress, "M2", "写入预处理清单", operation="写入", path=stage / "run.json")
                         atomic_write(stage / "run.json", json_bytes({**identity, "module": "M2",
@@ -256,7 +283,7 @@ def run_era5land(root, plan, config_path, params, load_config, progress):
             emit(progress, "M2", "校验预处理交接", operation="读取", path=destination / "run.json")
             saved = json.loads((destination / "run.json").read_bytes())
             expected = {"grid_manifest.parquet", "time_pentad_calendar.parquet", "run.json",
-                        "grid_day_era5land.parquet", "grid_pentad_base_era5land.parquet"}
+                        "grid_day_era5land.parquet", "grid_pentad_base_era5land.parquet", "study_area_sample_flow.parquet"}
             if (saved.get("upstream") != m1_link or saved.get("run_id") != record["run_id"]
                     or {path.name for path in destination.iterdir()} != expected
                     or saved.get("table_sha256") != {path.name: digest(path)

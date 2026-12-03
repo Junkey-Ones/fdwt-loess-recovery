@@ -57,7 +57,11 @@ def build_climatology(rows, support, params, combo):
             positive = sum(value > 0 for value in rain_values)
             threshold = float(np.percentile(rain_values, params["fr"]["percentile"])) if len(rain_values) >= settings["min_n"] else None
             usable = threshold is not None and threshold > 0 and positive >= settings["p95_min_nonzero_n"]
-            pools[p] = sm, rain_values, balance, threshold, positive, usable
+            deep = sorted(row["sm_deep_mm"] for row in sample
+                          if row.get("sm_deep_mm") is not None and np.isfinite(row["sm_deep_mm"]))
+            layer_pools = {field: sorted(r[field] for r in sample if r.get(field) is not None and np.isfinite(r[field]))
+                           for field in ("sm_l1_mm", "sm_l2_mm", "sm_l3_mm")}
+            pools[p] = sm, rain_values, balance, threshold, positive, usable, deep, layer_pools
             climate.append(dict(product_code=combo, grid_version=group[0]["grid_version"], grid_id=grid_id,
                                 pentad=p, clim_version="main", clim_start_year=first, clim_end_year=last,
                                 sm_n=len(sm), balance_n=len(balance), p_n=len(rain_values), p_nonzero_n=positive,
@@ -74,7 +78,14 @@ def build_climatology(rows, support, params, combo):
                                       for start, end in intervals) for row in annual}
             length = sum(flags.values())
             for row in annual:
-                sm, rain_values, balance, threshold, positive, usable = pools[row["pentad"]]
+                sm, rain_values, balance, threshold, positive, usable, deep, layer_pools = pools[row["pentad"]]
+                layer_smp = {}
+                for field, sample in layer_pools.items():
+                    level = row.get(field)
+                    p = gringorten(sample, level, settings) if level is not None and np.isfinite(level) else None
+                    layer_smp[field.replace("_mm", "_smp")] = None if p is None else p * settings["smp_multiplier"]
+                storage = row.get("sm_deep_mm")
+                deep_p = gringorten(deep, storage, settings) if storage is not None and np.isfinite(storage) else None
                 smp = gringorten(sm, row.get("sm_0_100_mm"), settings)
                 probability = gringorten(balance, row.get("balance_mm"), settings)
                 state = dict(grid_version=row["grid_version"], grid_id=grid_id, t_abs=row["t_abs"],
@@ -82,10 +93,12 @@ def build_climatology(rows, support, params, combo):
                              active_flag=flags[row["t_abs"]], active_window_length_L=length,
                              phenology_fallback=fallback)
                 active.append(state)
-                pentads.append({**row, **state, "product_combo": combo, "soil_product": soil,
+                pentads.append({**row, **state, **layer_smp, "product_combo": combo, "soil_product": soil,
                                 "precip_product": rain, "clim_version": "main",
                                 "land_cover": info.get("land_cover"),
                                 "smp": smp * settings["smp_multiplier"] if smp is not None else None,
+                                "deep_smp": None if deep_p is None else deep_p * settings["smp_multiplier"],
+                                "deep_rank_n": len(deep),
                                 "sm_rank_n": len(sm), "p95_mm": threshold, "p95_n": len(rain_values),
                                 "p_nonzero_n": positive, "p95_usable": usable,
                                 "balance_rank_n": len(balance), "balance_p": probability,

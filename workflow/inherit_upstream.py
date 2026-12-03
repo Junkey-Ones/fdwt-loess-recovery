@@ -1,4 +1,4 @@
-"""为仅修复M7求解器的新身份登记只读M1–M6继承；不复制或改写源数据。"""
+"""为下游修订登记只读上游继承；不复制或改写源数据。"""
 import ast
 import json
 from pathlib import Path
@@ -13,11 +13,16 @@ ALLOWED_CODE = {
                 "workflow/terminal_panel.py", "workflow/progress.py"}
 
 
-def upstream_projection(name, text):
-    """仅剔除明确属于M7的新增设置，其他配置变化一律拒绝继承。"""
+def upstream_projection(name, text, through="M6"):
+    """剔除目标模块之后的配置；其余上游配置变化一律拒绝继承。"""
     import yaml
     value = yaml.safe_load(text)
     if name == "config/params.yaml":
+        if through == "M5":
+            # 降噪验证只在 M6 使用；允许复用至 M5，并从 M6 重算。
+            lai = value.get("lai", {})
+            for key in ("method_lock", "denoise", "denoise_validation"):
+                lai.pop(key, None)
         for section, keys in {
             "route1": ("q1_censor_sensitivities", "model_sensitivities", "e1a", "supplements"),
             "infer": ("year_score_bootstrap", "year_score_calibration", "target_power"),
@@ -116,12 +121,26 @@ def progress_only_change(previous, current):
 def source_context(root, plan, config_path, params, source_alias, digest):
     """检查源身份、同方案和严格允许的M7代码差异，拒绝上游科学变更。"""
     from .run_module import validate_alias
+    import yaml
 
     source_alias = validate_alias(source_alias)
     if source_alias == plan["run_alias"]:
         raise ValueError("继承源与新别名必须不同。")
     source_plan = {**plan, "run_alias": source_alias, "run_id": None}
-    context = frozen_context(root, source_plan, config_path, params, digest, historical=True)
+    source_freeze_path = root / params["output"]["outputs"] / source_alias / "protocol_freeze.json"
+    source_freeze = json.loads(source_freeze_path.read_bytes())
+    source_configs = [name for name in source_freeze["input_snapshot"]
+                      if name.startswith("config/") and Path(name).name == "params.yaml"]
+    if len(source_configs) != 1:
+        raise ValueError("继承来源未冻结唯一参数配置。")
+    source_config_key = source_configs[0]
+    source_params = yaml.safe_load(source_freeze["input_snapshot"][source_config_key])
+    from .panel_steps import apply_lai_selection, lai_selection
+    source_selection = source_freeze.get("lai_selection", lai_selection(source_params))
+    apply_lai_selection(source_params, source_selection)
+    if plan.get("inherit_through", "M6") == "M6" and source_selection != lai_selection(params):
+        raise ValueError("LAI 方案变化须从 M6 重算，可复用至 M5。")
+    context = frozen_context(root, source_plan, root / source_config_key, source_params, digest, historical=True)
     record = context[0]
     for name, expected in record["input_sha256"].items():
         if name == "config/deviation_log.csv":
@@ -129,8 +148,10 @@ def source_context(root, plan, config_path, params, source_alias, digest):
                 raise ValueError("继承只允许追加偏离记录，不能改写历史偏离。")
         elif digest(root / name) != expected:
             if name not in {"config/params.yaml", "config/schema_registry.yaml", "config/specification_matrix.yaml"} or (
-                upstream_projection(name, (root / name).read_text(encoding="utf-8")) !=
-                upstream_projection(name, record["input_snapshot"][name])):
+                upstream_projection(name, (root / name).read_text(encoding="utf-8"),
+                                    plan.get("inherit_through", "M6")) !=
+                upstream_projection(name, record["input_snapshot"][name],
+                                    plan.get("inherit_through", "M6"))):
                 raise ValueError(f"上游冻结配置改变，禁止继承：{name}")
     current = {p.relative_to(root).as_posix(): digest(p) for folder in ("src", "workflow")
                for p in (root / folder).rglob("*.py")}
@@ -205,14 +226,18 @@ def load_inheritance(root, plan, config_path, params, digest):
     path = root / params["output"]["logs"] / plan["run_alias"] / "upstream_inheritance.json"
     if not path.exists():
         return None
-    if not plan["resume"] or plan["modules"] != [f"M{i}" for i in range(len(plan["modules"]))] or not 4 <= len(plan["modules"]) <= 8:
-        raise ValueError("本次继承仅支持续跑至M7或更早的下游模块；M8–M10尚未验收继承接口。")
+    valid_orders = [[f"M{i}" for i in range(n)] for n in range(4, 11)]
+    valid_orders.append([f"M{i}" for i in range(10) if i != 8])
+    # M8 与 M6/M7 在依赖图上可并行，完整路线的合法拓扑顺序并不唯一。
+    if not plan["resume"] or not any(set(plan["modules"]) == set(order) for order in valid_orders):
+        raise ValueError("继承运行需要按登记依赖续接 M3–M9。")
     context = frozen_context(root, plan, config_path, params, digest)
     manifest = json.loads(path.read_bytes())
     if manifest["run_id"] != context[0]["run_id"]:
         raise ValueError("继承清单与当前冻结身份不匹配。")
     checked_item(root, manifest["source_freeze"], digest)
-    source, changed = source_context(root, plan, config_path, params, manifest["source_alias"], digest)
+    source_plan = {**plan, "inherit_through": manifest.get("inherit_through", "M6")}
+    source, changed = source_context(root, source_plan, config_path, params, manifest["source_alias"], digest)
     if source[0]["run_id"] != manifest["source_run_id"] or changed != manifest["changed_code"]:
         raise ValueError("继承来源身份或代码差异改变。")
     modules = selected_modules(manifest.get("inherit_through", "M6"))

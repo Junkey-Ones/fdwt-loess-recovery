@@ -45,7 +45,7 @@ def duration(seconds):
 
 
 TERMINAL = {"passed", "reused", "conditional_skipped", "descriptive_only", "exited", "failed", "interrupted"}
-LABELS = {"running": "运行中", "waiting": "等待", "passed": "通过", "reused": "已复用",
+LABELS = {"running": "运行中", "waiting": "等待", "disabled": "关闭", "unneeded": "未执行", "passed": "通过", "reused": "已复用",
           "conditional_skipped": "条件跳过", "descriptive_only": "描述性完成", "exited": "按门槛退出",
           "failed": "失败", "interrupted": "已中断"}
 
@@ -64,8 +64,13 @@ class RunProgress:
         self.history = {}
         self.module_started = {}
         self.durations = {}
-        self.samples = deque()
+        self.steps = {}
+        self.active_step = {}
+        self.step_started = {}
+        self.step_seconds = {}
+        self.samples = deque(maxlen=128)
         self.phase_durations = {}
+        self.instance_durations = {}
         self.terminal = None
         self.history_target = None
         self.on_stage_change = None
@@ -77,6 +82,8 @@ class RunProgress:
         logs = root / params["output"]["logs"]
         run_logs = logs / plan["run_alias"]
         self.configure(plan["modules"], {})
+        self.steps = {m: dict(rows) for m, rows in plan.get("steps", {}).items()}
+        self.active_step.clear()
         if plan["modules"] == ["M0"]:
             return
         try:
@@ -99,6 +106,9 @@ class RunProgress:
                 path = (root / name).resolve()
                 if not path.is_relative_to(root):
                     return
+                if not path.exists():
+                    files.append((name, None, None))
+                    continue
                 info = path.stat()
                 files.append((name, info.st_size, info.st_mtime_ns))
             modes = [(module, (run_logs / f"module_io_{module}.json").is_file())
@@ -147,14 +157,14 @@ class RunProgress:
         with self.lock:
             if key != self.last_forecast:
                 self.last_forecast = key
-                self.forecasts.append((key[:2], snapshot["stage_elapsed"], snapshot["elapsed"],
+                self.forecasts.append(((event.module, event.stage, self.stage_started), snapshot["stage_elapsed"], snapshot["elapsed"],
                                        snapshot["eta"], snapshot["total_eta"], event.total is not None))
 
     def forecast_accuracy(self):
         """分别汇总本次观测阶段 ETA 与历史加权总 ETA 的覆盖和误差。"""
         with self.lock:
             rows = tuple(self.forecasts)
-            phases = dict(self.phase_durations)
+            phases = dict(self.instance_durations)
             elapsed = (self.finished_at if self.terminal else self.clock()) - self.started
         local = [None if estimate is None else abs(estimate - max(0, phases[key] - stage_elapsed))
                  for key, stage_elapsed, _, estimate, _, countable in rows if key in phases and countable]
@@ -177,9 +187,33 @@ class RunProgress:
             now = self.clock()
             old = self.current
             changed = (old.module, old.stage) != (event.module, event.stage)
+            # 同名自举阶段按模型或计数重新开始，文件明细切换沿用原阶段。
+            if not changed and event.unit and (event.done < old.done or
+                    (event.stage == "空间块自举" and event.detail.split(" · ")[0] != old.detail.split(" · ")[0])):
+                changed = True
+            rows = self.steps.get(event.module, {})
+            active = self.active_step.get(event.module)
+            if active and (event.state in TERMINAL or (event.stage in rows and active != event.stage)):
+                key = (event.module, active)
+                self.step_seconds[key] = self.step_seconds.get(key, 0) + now - self.step_started[key]
+            if event.state in TERMINAL:
+                if active:
+                    rows[active] = event.state
+                for step, state in rows.items():
+                    if state == "waiting":
+                        rows[step] = "reused" if event.state == "reused" else "unneeded"
+            elif event.stage in rows:
+                if active and active != event.stage:
+                    rows[active] = "passed"
+                if active != event.stage:
+                    self.step_started[event.module, event.stage] = now
+                self.active_step[event.module] = event.stage
+                rows[event.stage] = "running"
             if changed:
                 if old.module and old.state == "running":
-                    self.phase_durations[old.module, old.stage] = now - self.stage_started
+                    seconds = now - self.stage_started
+                    self.phase_durations[old.module, old.stage] = seconds
+                    self.instance_durations[old.module, old.stage, self.stage_started] = seconds
                 self.stage_started = self.updated = now
                 self.samples.clear()
             if event.done > (0 if changed else old.done):
@@ -188,8 +222,6 @@ class RunProgress:
             if event != old:
                 self.reported = now
                 self.reported_cpu = process_time()
-            while self.samples and self.samples[0][0] < now - 30:
-                self.samples.popleft()
             self.current = event
             if event.module:
                 self.modules[event.module] = event.state
@@ -210,6 +242,9 @@ class RunProgress:
             if state in {"failed", "interrupted"} and self.current.module:
                 if self.modules.get(self.current.module) == "running":
                     self.modules[self.current.module] = state
+                    active = self.active_step.get(self.current.module)
+                    if active:
+                        self.steps[self.current.module][active] = state
 
     def snapshot(self):
         with self.lock:
@@ -217,13 +252,28 @@ class RunProgress:
             event = self.current
             stale = now - self.reported
             samples = [(t, n) for t, n in self.samples if t >= now - 30]
+            if len(samples) < 2 and len(self.samples) >= 2:
+                samples = list(self.samples)[-2:]
             speed = eta = None
             if len(samples) >= 2 and event.unit and event.state == "running":
                 span = samples[-1][0] - samples[0][0]
-                if span > 0 and samples[-1][1] > samples[0][1] and now - self.updated < 30:
+                if span > 0 and samples[-1][1] > samples[0][1] and now - self.updated < max(30, 2 * span / (len(samples) - 1)):
                     speed = (samples[-1][1] - samples[0][1]) / span
                     if event.total is not None:
                         eta = max(0, event.total - event.done) / speed
+            eta_range = None
+            if eta is not None and len(samples) >= 5:
+                rates = sorted((t2 - t1) / (n2 - n1) for (t1, n1), (t2, n2)
+                               in zip(samples, samples[1:]) if t2 > t1 and n2 > n1)
+                if len(rates) >= 4:
+                    remaining_units = max(0, event.total - event.done)
+                    eta_range = tuple(remaining_units * rates[round((len(rates)-1)*q)] for q in (.25, .75))
+            basis = "实测速率" if eta is not None else ""
+            historical = self.history.get((event.module, event.stage))
+            if eta is None and historical and not event.unit and event.state == "running":
+                left = historical - (now - self.stage_started)
+                if left > 0:
+                    eta, basis = left, "历史耗时"
             fraction = min(0.999, event.done / event.total) if event.total and event.state == "running" else None
             remaining = []
             for module, state in self.modules.items():
@@ -238,8 +288,7 @@ class RunProgress:
                     if stale >= 30 or (eta is None and elapsed >= estimate):
                         remaining.append(None)
                     elif eta is not None and historical_stage is not None:
-                        prior = sum(self.history.get(key, seconds) for key, seconds in self.phase_durations.items()
-                                    if key[0] == module)
+                        prior = elapsed - (now - self.stage_started)
                         tail = max(0, estimate - prior - historical_stage)
                         remaining.append(eta + tail)
                     else:
@@ -259,9 +308,20 @@ class RunProgress:
                 overall, total_eta = 1.0, 0
             elif self.terminal:
                 overall = total_eta = eta = speed = None
-            return dict(event=event, elapsed=elapsed, stage_elapsed=now - self.stage_started, stale=stale,
+            steps = self.steps.get(event.module, {})
+            step_times = {}
+            for name, state in steps.items():
+                key = (event.module, name)
+                if key in self.step_started:
+                    elapsed_step = self.step_seconds.get(key, 0)
+                    if state == "running" or (self.terminal in {"failed", "interrupted"} and key not in self.step_seconds):
+                        elapsed_step += now - self.step_started[key]
+                    step_times[name] = elapsed_step
+            return dict(event=event, step_times=step_times, since_advance=now - self.updated, elapsed=elapsed, stage_elapsed=now - self.stage_started, stale=stale,
                         quiet_cpu=process_time() - self.reported_cpu,
                         speed=speed, eta=eta, module_eta=module_eta if not self.terminal else None,
+                        steps=dict(self.steps.get(event.module, {})), eta_basis=basis, eta_range=eta_range,
+                        module_elapsed=now - self.module_started.get(event.module, now),
                         fraction=fraction, overall=overall, total_eta=total_eta,
                         modules=dict(self.modules), terminal=self.terminal)
 

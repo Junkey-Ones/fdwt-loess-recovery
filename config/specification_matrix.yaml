@@ -2,6 +2,35 @@ protocol_version: v1.3.1
 freeze_status: frozen
 combination_policy: one_family_at_a_time
 reference: main
+lai_denoise_validation_protocol:
+  whittaker_candidates: [1, 10, 100, 1000]
+  sg_candidates: [5, 7, 9]
+  difference_order: 2
+  polynomial_order: 2
+  max_gap_slots: 4
+  min_segment_observations: 5
+  selection_years: [2003, 2007]
+  evaluation_years: [2008, 2023]
+  split_fractions: [0.6, 0.2, 0.2]
+  gap_lengths: [1, 2, 4]
+  masking_fractions: [0.1, 0.2, 0.3]
+  improvement_min: 0.05
+  stratum_degradation_max: 0.05
+  min_stratum_blocks: 10
+  computable_min: 0.99
+  bootstrap_n: 500
+  alpha: 0.05
+  synthetic_max_jump_error_fraction: 0.10
+  synthetic_jump_tail_quantile: 0.95
+lai_denoise_calibration:
+  pilot_repetitions: 100
+  formal_repetitions: 1000
+  bootstrap_n: 500
+  partial_simulation_versions: [native_m6_partial_v5, native_m6_quality_v6]
+  partial_simulation_scenarios: [null_clean, null_random_noise, null_isolated_low, null_seasonal_missing, null_rare_forest, additive_random_noise, isolated_low_noise, interaction_spatiotemporal, seasonal_missing, abrupt_change, rare_forest]
+  hourly_null_v7_pilot_scenarios: [null_clean, null_random_noise, null_isolated_low, null_seasonal_missing, null_rare_forest, null_quality_flags, latent_duration_main_exploratory, latent_duration_interaction_exploratory]
+  perturb_repetitions: 200
+  perturb_scales: [0, 0.5, 1, 2]
 m7_supplements: [fz, dfai]
 m7_model_sensitivities:
   - nonforest
@@ -19,6 +48,20 @@ m7_model_sensitivities:
   - complete_followup
   - active_window
 estimands:
+  dry_at_root_recovery:
+    families: [product]
+    specifications: [main, land_surface_replacement, gldas_native]
+    excluded_variants: [precip_replacement, combined_replacement]
+    n_specifications: 3
+  deep_release_probability:
+    families: [product]
+    specifications: [main, land_surface_replacement, gldas_native]
+    excluded_variants: [precip_replacement, combined_replacement]
+    n_specifications: 3
+  early_extreme_storage_difference:
+    families: [product]
+    specifications: [main, land_surface_replacement, precip_replacement, combined_replacement, gldas_native]
+    n_specifications: 5
   recovery_distribution:
     families:
     - termination
@@ -347,19 +390,18 @@ families:
   - alpha_20
   - alpha_41
 selectable_variants:
-- lai_four_of_five
 - main
 - fixed_season
 variant_labels:
   main:
-    label: 5/5年严格方案（原预设主分析）
-    description: 动态物候；事件前五年全部有效；年度时间与空间覆盖均至少70%
+    label: 根区恢复与深层水响应（主分析）
+    description: 动态物候，按各估计量的风险集及深层有效观测入组
   lai_four_of_five:
     label: 4/5年方案（Q3修订主分析）
     description: 同一五年窗至少四年有效；按实际年份计算趋势；覆盖和QC不变
   fixed_season:
-    label: 固定季节方案（5/5年）
-    description: 物候改为固定4—9月；仍要求五年全部有效；不与4/5叠加
+    label: 深层水响应（固定季节敏感性）
+    description: 固定4—9月物候，沿用相同深层结局与暴露窗
 applicability:
   unlisted_family: 该估计对象未登记该定义族，记 not_applicable。
   unsupported_input: 未获数据放行或缺少适用年份、变量或网格时，记 not_applicable 并列明原因。

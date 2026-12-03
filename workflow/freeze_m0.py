@@ -67,6 +67,15 @@ def alias_lock(root, alias):
     return index_lock(root / "logs" / ".run_locks" / f"{key}.lock", blocking=False)
 
 
+def code_identity(root):
+    """生成与M0冻结一致的完整代码身份。"""
+    paths=sorted(path for directory in ("src","workflow") for path in (root/directory).rglob("*.py"))
+    snapshot={path.relative_to(root).as_posix():path.read_bytes().decode("utf-8") for path in paths}
+    files={path:sha256(source.encode("utf-8")).hexdigest() for path,source in snapshot.items()}
+    commit=subprocess.check_output(["git","rev-parse","HEAD"],cwd=root,text=True).strip()
+    return snapshot,files,commit,sha256(json_bytes({"files":files,"git_commit":commit})).hexdigest()
+
+
 def register_freeze(root, plan, params, report, inputs, build_run_id, modules):
     """冻结协议输入和代码身份，索引最后发布以支持失败后重试。"""
     checks = {row["check_id"]: row["status"] for row in report["checks"]}
@@ -79,16 +88,14 @@ def register_freeze(root, plan, params, report, inputs, build_run_id, modules):
                  "metadata/site_boundary_acceptance.csv"}
     snapshot = {path: content.decode("utf-8") for path, content in inputs.items() if path not in m1_inputs}
     input_hashes = {path: report["input_sha256"][path] for path in snapshot}
+    area = report.get("study_area_audit", {})
     params_hash = sha256(json_bytes({"inputs": input_hashes, "product_combo": plan["product_combo"],
-                                    "variant": plan["variant"]})).hexdigest()
-    code_paths = sorted(path for directory in ("src", "workflow")
-                        for path in (root / directory).rglob("*.py"))
-    code_snapshot = {path.relative_to(root).as_posix(): path.read_bytes().decode("utf-8")
-                     for path in code_paths}
-    code_files = {path: sha256(source.encode("utf-8")).hexdigest()
-                  for path, source in code_snapshot.items()}
-    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
-    code_hash = sha256(json_bytes({"files": code_files, "git_commit": commit})).hexdigest()
+                                    "variant": plan["variant"], "study_area": plan.get("study_area", "rectangle"),
+                                    "study_area_audit": area, "lai_selection": plan.get("lai_selection")})).hexdigest()
+    code_snapshot,code_files,commit,code_hash=code_identity(root)
+    from src.M6.scr_method_lock import resolve_rectangle_method_lock
+    if resolve_rectangle_method_lock(root,plan,params,code_hash)!=report.get("method_lock_audit"):
+        raise ValueError("M0审计后主评价方法证据发生变化。")
     run_id = build_run_id(params, params_hash, code_hash)
     if plan["run_id"] not in (None, run_id):
         raise ValueError("指定的 run_id 与当前参数和代码哈希不一致。")
@@ -110,10 +117,24 @@ def register_freeze(root, plan, params, report, inputs, build_run_id, modules):
         "protocol_version": report["protocol_version"], "params_hash": params_hash,
         "code_hash": code_hash, "git_commit": commit, "random_seed": params["random"],
         "product_combo": plan["product_combo"], "variant": plan["variant"],
+        "study_area": plan.get("study_area", "rectangle"),
     }
-    record = {**identity, "registration": report["registration"], "regional_release": False,
+    from src.M0.scr_study_area import geopackage_bytes
+    area_dir = roots["frozen"] / "study_area" / alias
+    if not area_dir.is_relative_to(roots["frozen"]):
+        raise ValueError("研究区冻结路径超出登记目录。")
+    if area:
+        geometry, boundary_id = area["geometry"], area["boundary_id"]
+    else:
+        rectangle = json.loads(inputs["metadata/study_area_rectangle.geojson"])
+        geometry, boundary_id = rectangle["geometry"], rectangle["id"]
+    area_files = [(area_dir / "study_area.gpkg", geopackage_bytes(geometry,boundary_id)),
+                  (area_dir / "run.json", json_bytes(identity))]
+    record = {**identity, "lai_selection": plan["lai_selection"], "registration": report["registration"], "regional_release": False,
               "input_sha256": input_hashes, "input_snapshot": snapshot,
-              "code_files": code_files, "code_snapshot": code_snapshot}
+              "code_files": code_files, "code_snapshot": code_snapshot, "study_area_audit": area,
+              "method_lock_audit":report.get("method_lock_audit"),
+              "study_area_file":relative(area_files[0][0])}
     protocol_path = output / "protocol_freeze.json"
     index_row = {"run_alias": alias, "run_id": run_id, "interim_root": relative(roots["interim"]),
                  "frozen_root": relative(roots["frozen"]), "outputs_path": relative(output),
@@ -128,6 +149,8 @@ def register_freeze(root, plan, params, report, inputs, build_run_id, modules):
         "input_files": [{"path": path, "sha256": digest} for path, digest in input_hashes.items()],
         "output_files": [{"path": relative(protocol_path), "sha256": sha256(json_bytes(record)).hexdigest()}],
     }
+    receipt["output_files"].extend({"path":relative(path),"sha256":sha256(content).hexdigest()}
+                                   for path,content in area_files)
     with index_lock(root / "logs" / ".run_index.lock"):
         index = csv.DictReader(StringIO(index_path.read_text(encoding="utf-8-sig")))
         if index.fieldnames != list(index_row):
@@ -138,6 +161,8 @@ def register_freeze(root, plan, params, report, inputs, build_run_id, modules):
             raise ValueError("运行别名已登记，请使用新别名。")
         if output.exists() and (not plan["resume"] or (any(output.iterdir()) and not protocol_path.is_file())):
             raise ValueError("运行输出目录已存在，请使用新别名。")
+        for path,content in area_files:
+            atomic_write(path,content)
         atomic_write(protocol_path, json_bytes(record))
         atomic_write(output / "run.json", json_bytes(identity))
         atomic_write(logs / "run.json", json_bytes(identity))

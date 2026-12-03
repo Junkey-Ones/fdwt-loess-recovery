@@ -1,3 +1,30 @@
+study_area:
+  default: rectangle
+  rectangle_bbox: [102, 34, 115, 41]
+  segmentize_deg: 0.0001
+  options:
+    rectangle:
+      label: 经纬度矩形研究区
+      description: 102–115°E、34–41°N；保留完整矩形
+      boundary_id: loess_rectangle_v2
+    loess_plateau:
+      label: 黄土高原空间研究区
+      description: 黄土高原边界∩现有矩形；正式放行以M0审计为准
+      boundary_id: loess_plateau_prj_clip_v1
+      source_path: data/raw/Spatial_extent_of_the_Loess_Plateau.rar
+      source_kind: rar_shapefile
+      shape_member: fr.shp
+      prj_member: fr.prj
+      xml_member: fr.shp.xml
+      source_status: verified
+      license_status: verified
+      acceptance_status: accepted
+      deviation_id: dev_study_area_loess_intersection_20261128
+      source_citation: RESDC DATAID=140 黄土高原空间范围；无独立版本号，XML处理于2014–2015年，本地获取于2026年（用户确认）
+      license_reference: 用户确认按RESDC注册用户科研教学规范及数据使用协议，成果标注来源致谢，不再分发或商业使用
+      source_sha256: a6e74b9d4f84d05a21af9883e8199085fe88e7593bcbb5fb9aa1a40f0cc6569e
+      coordinate_rule: prj_authoritative_ballpark_transform
+      repair_rule: make_valid_polygon_parts
 grid:
   resolution_deg: 0.1
   main_version: era5land_010
@@ -11,6 +38,7 @@ time:
   flux_requires_complete_days: true
 spatial:
   valid_area_min: 0.7
+  area_closure_rtol: 0.000001
   gldas_regrid: conservative_area
   gldas_native_rerun: true
 mask:
@@ -125,6 +153,121 @@ dfai:
 wet_process:
   allow_one_gap: false
 lai:
+  method_lock: null
+  denoise:
+    method: none
+    version: exploratory_v1
+    deviation_id: dev_lai_denoise_exploratory_20261128
+    whittaker_lambda: 10
+    whittaker_candidates: [1, 10, 100, 1000]
+    sg_window: 7
+    sg_candidates: [5, 7, 9]
+    polynomial_order: 2
+    difference_order: 2
+    max_gap_slots: 4
+    min_segment_observations: 5
+    valid_raw_range: [0, 100]
+  denoise_validation:
+    enabled: false
+    selection_protocol: development_lock_validation_holdout_v2
+    pixels_per_grid_tile: 1
+    selection_years: [2003, 2007]
+    evaluation_years: [2008, 2023]
+    split_fractions: [0.6, 0.2, 0.2]
+    gap_lengths: [1, 2, 4]
+    masking_fractions: [0.1, 0.2, 0.3]
+    masking_rule: disjoint_exact_gap_v1
+    reference_coverage_audit: retain_ineligible_v1
+    masked_coverage_rule: original_observations_only_v1
+    trend_eligibility_rule: production_original_years_v2
+    improvement_min: 0.05
+    stratum_degradation_max: 0.05
+    min_stratum_blocks: 10
+    computable_min: 0.99
+    bootstrap_n: 500
+    alpha: 0.05
+    synthetic_repetitions: 100
+    synthetic_length: 40
+    synthetic_low: 30
+    synthetic_high: 70
+    synthetic_jump_window_slots: 5
+    synthetic_noise_sd: 3
+    synthetic_max_jump_error_fraction: 0.10
+    synthetic_jump_tail_quantile: 0.95
+    perturb_scales: [0, 0.5, 1, 2]
+    perturb_repetitions: 200
+    perturb_block_assignment: native_pixel_center_configured_block_v1
+    modis_sphere_radius_m: 6371007.181
+    baseline_rtol: 0.000001
+    baseline_atol: 0.00000001
+    zero_reference_check: candidate_annual_exposure_v2
+    pilot_repetitions: 100
+    formal_repetitions: 1000
+    fwer_upper_max: 0.075
+    coverage_lower_min: 0.925
+  denoise_evaluation:
+    common_sample: true
+    leave_block_out: false
+    measurement_perturbation: false
+    calibration: disabled
+  calibration:
+    simulation_version: native_m6_partial_v5
+    hourly_null_v7:
+      m1_file_roundtrip: false
+      soil_background_m3_m3: [0.18, 0.38]
+      soil_drought_m3_m3: [0.01, 0.04]
+      deep_water_m3_m3: [0.15, 0.40]
+      drought_duration_pentads: [4, 10]
+      prolonged_recovery_fraction: 0.25
+      missing_censor_fraction: 0.25
+      rain_gamma_shape: 1.5
+      rain_gamma_scale_mm: 2.0
+      daily_evap_mm: 1.0
+      daily_pet_mm: 2.0
+      runoff_surface_fraction: 0.05
+      runoff_subsurface_fraction: 0.02
+      temperature_k: [273.15, 298.15]
+    synthetic_quality_v6:
+      shared_slot_probabilities: {aerosol: 0.03, saturated: 0.02, rejected: 0.01}
+      pixel_probabilities: {aerosol: 0.03, saturated: 0.02, rejected: 0.01}
+      quantization: nearest_even_v1
+    block_count: 60
+    event_years: [2008, 2023]
+    events_per_cluster: 2
+    slots_per_year: 92
+    active_slots: [20, 72]
+    raw_baseline: 35
+    raw_baseline_sd: 6
+    raw_trend_sd: 0.7
+    raw_season_amplitude: 12
+    raw_noise_sd: 3
+    low_outlier_fraction: 0.05
+    low_outlier_raw: 20
+    missing_fraction: 0.10
+    missing_gap_slots: 6
+    abrupt_change_raw: 15
+    spatial_correlation: 0.10
+    year_correlation: 0.10
+    fr_intercept: -1.0
+    recovery_intercept: -2.2
+    censor_fraction: 0.25
+    true_trend_beta: 0.25
+    true_interaction_beta: 0.20
+    forest_blocks: 1
+    synthetic_pixel_area_weights: [1.0, 2.0, 1.0]
+    synthetic_pixel_baseline_sd: 1.0
+    synthetic_active_start_pentad: 5
+    synthetic_active_end_range: [60, 73]
+    synthetic_event_start_candidates: [[6, 10, 14], [36, 40, 44]]
+    synthetic_water_range_mm: [50.0, 250.0]
+    synthetic_covariate_ranges:
+      annual_p_mean_mm: [200.0, 700.0]
+      apr_sep_t2m_mean_c: [0.0, 25.0]
+      sand_0_30: [15.0, 80.0]
+      clay_0_30: [5.0, 45.0]
+      elevation_m: [500.0, 2500.0]
+      slope_deg: [0.0, 25.0]
+    scenarios: [null_clean, null_random_noise, null_isolated_low, null_seasonal_missing, null_rare_forest, additive_random_noise, isolated_low_noise, interaction_spatiotemporal, seasonal_missing, abrupt_change, rare_forest]
   mask_version: main
   qc_version: aerosol_allowed
   scale_factor: 0.1
@@ -176,7 +319,7 @@ route1:
   - missing
   ipcw: sensitivity
   q1_censor_sensitivities: [complete_followup, active_window]
-  model_sensitivities: [nonforest, q2_mean, common_sample, one_per_exposure, inverse_exposure, short, long, complete_followup, active_window, block_50km, block_200km, year_factor, reduced_soil_terrain, q3_continuous]
+  model_sensitivities: [q2_mean, block_50km, block_200km, year_factor, reduced_soil_terrain]
 route2:
   t0: t_s
   h: 12
@@ -265,7 +408,7 @@ multiple_testing:
   families:
     q1: [annual_rt_trend, annual_delta_smp_trend, annual_rr_trend]
     q2: [fr_pre_sync_rr_contrast, fr_pre_sync_delta_smp_contrast]
-    q3: [lai_trend_recovery_risk, lai_trend_fr, lai_trend_deep_recovery_risk, lai_trend_deep_fr]
+    q3: [early_extreme_storage_difference]
   map_bh_q: 0.05
 protocol:
   version: v1.3.1
@@ -318,3 +461,9 @@ robustness:
   match_tolerance: 1
 review:
   minimum_events: 30
+q3_vertical:
+  revision: q3_vertical_20261203
+  amendment: docs/论文方向与构想/Q3转向实施计划_深层土壤水响应.md
+  dry_percentile: 20
+  exposure_end: 2
+  followup: 12

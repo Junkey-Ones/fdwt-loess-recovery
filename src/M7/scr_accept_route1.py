@@ -12,6 +12,39 @@ def require(ok, item):
         raise ValueError(f"M7验收失败：{item}")
 
 
+COEFFICIENT_INFERENCE = ("std_error", "ci_low", "ci_high", "ci_method", "p_raw", "p_holm")
+MARGINAL_INFERENCE = ("ci_low", "ci_high", "difference_ci_low", "difference_ci_high", "ci_method")
+
+
+def model_publication(manifests, coefficients, marginal, *, clear=False):
+    """按模型级放行状态清理或验收正式推断字段；点估计与分方法诊断不变。
+
+    主模型和敏感性以方案与模型双键连接。clear仅供拟合器组装输出时使用；
+    冻结前使用默认只检查模式，异常阻止发布。
+    """
+    def key(row):
+        return row.get("sensitivity"), row["analysis_id"]
+    lookup = {key(row): row for row in manifests}
+    require(len(lookup) == len(manifests), "模型发布清单重复键")
+    removed = 0
+    for rows, fields in ((coefficients, COEFFICIENT_INFERENCE), (marginal, MARGINAL_INFERENCE)):
+        for row in rows:
+            require(key(row) in lookup, f"发布行缺少模型清单：{key(row)}")
+            model = lookup[key(row)]
+            if model["inference_level"] in ("formal", "sensitivity_interval"):
+                continue
+            invalid = [field for field in fields if row.get(field) is not None]
+            if clear:
+                for field in invalid:
+                    row[field] = None
+                removed += len(invalid)
+                if invalid and not model.get("inference_warning"):
+                    model["inference_warning"] = "模型级联合推断未放行；仅发布点估计，分方法区间仅作诊断"
+            else:
+                require(not invalid, f"未放行模型残留正式推断字段：{key(row)}：{invalid}")
+    return removed
+
+
 def audit_curve(history, curve, expected=None):
     """独立按事件轨迹计数，核对每候在险、退出、恢复及累计概率。"""
     at, exits, recovered = Counter(), Counter(), Counter()
@@ -124,6 +157,12 @@ def model_report(result, details):
         lines.append(f"- IPCW {row['version']}：{row['status']}")
     for model,status in details["firth_applicability"].items():
         lines.append(f"- Firth {model}：{status}")
+    if "q3_vertical_estimates" in result:
+        lines.extend(["", "## 深层水估计", "", "|估计量|候|样本/母集|估计值|单位|区间状态|",
+                      "|---|---:|---:|---:|---|---|"])
+        for row in result["q3_vertical_estimates"]:
+            lines.append(f"|{row['estimand']}|{row['followup']}|{row['n_used']}/{row['n_eligible']}|"
+                         f"{row['estimate']}|{row['unit']}|{row['interval_method']}|")
     return "\n".join(lines) + "\n"
 
 

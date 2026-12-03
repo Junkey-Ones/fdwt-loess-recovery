@@ -22,6 +22,8 @@ def preceding_mean(series, t, width, field):
 def link_exposures(events, rows, vegetation, covariates, params, *, include_audit=True, variant="main"):
     """按事件起始年连接历史暴露，返回长表及暴露簇审计。"""
     settings = params["lai"]
+    from src.M6.scr_denoise_lai import method_identity
+    method = method_identity(params)
     required = (params["sensitivity"]["lai"]["relaxed_valid_years"] if variant == "lai_four_of_five"
                 else settings["main_requires_full"])
     if not 2 <= required <= settings["window_years"]:
@@ -30,7 +32,7 @@ def link_exposures(events, rows, vegetation, covariates, params, *, include_audi
     if vegetation and not any(row["mask_version"] == settings["mask_version"]
                               and row["qc_version"] == settings["qc_version"] for row in vegetation):
         raise ValueError("植被年表没有当前配置的掩膜及QC版本，不能将旧版输入静默当作全部缺失。")
-    annual = {}
+    annual, original_years = {}, set()
     for row in vegetation:
         if (not row["annual_valid"]
                 or row["mask_version"] != settings["mask_version"]
@@ -41,7 +43,18 @@ def link_exposures(events, rows, vegetation, covariates, params, *, include_audi
                                       ("spatial_coverage", "annual_space_cover_min"))):
             continue
         key = (row["grid_id"], row["year"], row["vegetation_product"], row["phenology_mode"])
+        if row["vegetation_product"] == "mcd15a3h":
+            observed_method = row.get("denoise_method") or "none"
+            if observed_method != method["denoise_method"]:
+                raise ValueError("LAI年表降噪方法与当前配置不匹配。")
+            if observed_method != "none" and row.get("denoise_params_hash") != method["denoise_params_hash"]:
+                raise ValueError("LAI年表降噪参数身份与当前冻结不匹配。")
+        if key in original_years:
+            raise ValueError(f"植被年值重复：{key}")
+        original_years.add(key)
         value = row["vegetation_annual_mean"]
+        if row.get("denoise_status") == "failed":
+            continue
         if key in annual or value is None or not isfinite(value):
             raise ValueError(f"植被年值重复或无效：{key}")
         annual[key] = value
@@ -59,8 +72,10 @@ def link_exposures(events, rows, vegetation, covariates, params, *, include_audi
         mode = event["phenology_mode"]
         lai = [(y, annual[grid_id, y, "mcd15a3h", mode]) for y in range(year-width, year)
                if (grid_id, y, "mcd15a3h", mode) in annual]
-        full = eligible and len(lai) == width
-        accepted = eligible and len(lai) >= required
+        observed_years = [y for y in range(year-width, year) if (grid_id,y,"mcd15a3h",mode) in original_years]
+        full = eligible and len(observed_years) == width
+        accepted = eligible and len(observed_years) >= required
+        computable = accepted and len(lai) == len(observed_years)
         cluster = f"{grid_id}:{year}" if accepted else None
         if accepted and include_audit:
             clusters[(grid_id, year)].append(event["episode_id"])
@@ -93,13 +108,15 @@ def link_exposures(events, rows, vegetation, covariates, params, *, include_audi
                    (name != "land_cover" and not isfinite(value))]
         output.append(dict(core, episode_id=event["episode_id"], exposure_version=version, grid_id=grid_id,
                            year=year, window_start_year=year-width, window_end_year=year-1, window_years=width,
-                           LAI_base=mean(value for _, value in lai) if accepted else None,
-                           LAI_trend=sen_slope(lai) if accepted else None, LAI_n_valid_years=len(lai),
+                           LAI_base=mean(value for _, value in lai) if computable else None,
+                           LAI_trend=sen_slope(lai) if computable else None, LAI_n_valid_years=len(observed_years),
+                           denoise_status="passed" if computable else "unavailable", **method,
                            LAI_in_exposure_period=eligible, LAI_required_valid_years=required, LAI_window_eligible=accepted,
-                           LAI_valid_years=json.dumps([y for y, _ in lai]),
-                           LAI_valid_year_span=lai[-1][0]-lai[0][0] if lai else None,
+                           LAI_valid_years=json.dumps(observed_years),
+                           LAI_valid_year_span=observed_years[-1]-observed_years[0] if observed_years else None,
                            LAI_full_window=full, LAI_exposure_cluster=cluster,
-                           LAI_missing_reason=None if accepted else ("历史有效年不足" if eligible else "事件年不在暴露期"),
+                           LAI_missing_reason=(None if computable else "有效年内降噪失败" if accepted
+                                               else "历史有效年不足" if eligible else "事件年不在暴露期"),
                            NDVI_base=mean(value for _, value in ndvi) if ndvi_full else None,
                            NDVI_trend=sen_slope(ndvi) if ndvi_full else None, NDVI_n_valid_years=len(ndvi),
                            NDVI_missing_reason=None if ndvi_full else "不在共同期或历史年不全",
@@ -109,8 +126,8 @@ def link_exposures(events, rows, vegetation, covariates, params, *, include_audi
                            deep_window_start_tabs=t-pre, deep_window_end_tabs=t-1,
                            deep_missing_reason=("事件前候不全" if deep is None else
                                                 "同候基准不足或零方差" if deep_z is None else None),
-                           exposure_complete_L=accepted and not missing, exposure_complete_D=deep_z is not None and not missing,
-                           exposure_complete_I=accepted and deep_z is not None and not missing,
+                           exposure_complete_L=computable and not missing, exposure_complete_D=deep_z is not None and not missing,
+                           exposure_complete_I=computable and deep_z is not None and not missing,
                            core_covariate_missing_reason="；".join(missing)))
     return output, audit_clusters(clusters, params, variant=variant)
 

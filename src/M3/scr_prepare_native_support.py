@@ -70,6 +70,12 @@ def overlap(grid, bbox, resolution, tile):
     half = resolution / 2
     result = []
     for index, row in enumerate(grid):
+        if row.get("study_geometry_wkb"):
+            from src.M2.scr_clip_study_area import native_overlap
+            pixels, areas = native_overlap(row, tile)
+            if len(pixels):
+                result.append((np.full(len(pixels), index, dtype=np.int32), pixels, areas))
+            continue
         lo, hi = radius * np.deg2rad([max(south, row["lat"] - half), min(north, row["lat"] + half)])
         w, e = radius * np.deg2rad([max(west, row["lon"] - half), min(east, row["lon"] + half)])
         x0 = max(0, int(np.floor((w * np.cos(hi / radius) - left) / dx)))

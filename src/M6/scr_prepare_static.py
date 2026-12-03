@@ -17,7 +17,7 @@ def grid_bounds(grid, bbox, resolution):
                       min(east,g["lon"]+half),min(north,g["lat"]+half)) for g in grid])
 
 
-def soil_values(paths, bounds, minimum, report):
+def soil_values(paths, bounds, minimum, report, *, geometries=None):
     """按完整三层厚度加权，在 Goode 等积投影内计算像元交叠。"""
     import rasterio
     import shapely
@@ -58,6 +58,9 @@ def soil_values(paths, bounds, minimum, report):
         lat = np.concatenate((np.full(65,s),s+(n-s)*t,np.full(65,n),n-(n-s)*t))
         x,y = project.transform(lon,lat)
         polygon = shapely.Polygon(np.column_stack((x,y)))
+        if geometries and geometries[done]:
+            from src.M2.scr_clip_study_area import projected_geometry
+            polygon = projected_geometry(geometries[done], base.crs.to_wkt())
         if not polygon.is_valid or polygon.area <= 0:
             raise ValueError("SoilGrids 目标格点投影异常。")
         l,b,r,u = polygon.bounds
@@ -145,7 +148,7 @@ def slope_patch(padded, latitude):
     return out
 
 
-def dem_values(paths, bounds, minimum, report, *, workers=1):
+def dem_values(paths, bounds, minimum, report, *, workers=1, geometries=None):
     """使用相邻瓦片邻点求坡度并按球面交叠面积汇总。"""
     files={tile_key(p):p for p in paths}
     if len(files)!=len(paths):
@@ -195,6 +198,11 @@ def dem_values(paths, bounds, minimum, report, *, workers=1):
                 bottom=np.maximum(max(south,s),lat-step/2)
                 y=np.maximum(0,np.sin(np.deg2rad(top))-np.sin(np.deg2rad(bottom)))
                 weight=y[:,None]*np.deg2rad(x)
+                if geometries and geometries[i]:
+                    from src.M2.scr_clip_study_area import angular_overlap
+                    weight, _ = angular_overlap(geometries[i],
+                        np.maximum(max(west,w),lon-step/2)[None,:], bottom[:,None],
+                        np.minimum(min(east,w+1),lon+step/2)[None,:], top[:,None])
                 center=padded[y0+1:y1+1,x0+1:x1+1]
                 slope=slope_patch(padded[y0:y1+2,x0:x1+2],np.broadcast_to(lat[:,None],center.shape))
                 sums = np.empty(4)
@@ -219,8 +227,11 @@ def dem_values(paths, bounds, minimum, report, *, workers=1):
             done += len(candidate)
     report("汇总 NASADEM", "整理高程、坡度及来源覆盖率", done=done, total=total, unit="瓦片格点")
     results=[]
-    for row,(w,s,e,n),sources in zip(totals,bounds,source_area):
+    for i, (row,(w,s,e,n),sources) in enumerate(zip(totals,bounds,source_area)):
         total=np.deg2rad(e-w)*(np.sin(np.deg2rad(n))-np.sin(np.deg2rad(s)))
+        if geometries and geometries[i]:
+            from src.M2.scr_clip_study_area import angular_overlap
+            _, total = angular_overlap(geometries[i], w, s, e, n)
         record={"nasadem_num_area_fractions":json.dumps(
                     {str(i):float(a/total) for i,a in enumerate(sources) if a>0}),
                 "slope_method":"nasadem_quadric_3x3_unweighted_enu"}
@@ -236,8 +247,9 @@ def static_covariates(soil, terrain, grid, bbox, params, report, *, workers=1):
     """生成逐格点静态协变量及覆盖审计。"""
     bounds=grid_bounds(grid,bbox,params["grid"]["resolution_deg"])
     minimum=params["spatial"]["valid_area_min"]
-    soil_rows,zero=soil_values(soil,bounds,minimum,report)
+    geometries = [g.get("study_geometry_wkb") for g in grid]
+    soil_rows,zero=soil_values(soil,bounds,minimum,report,geometries=geometries)
     report("汇总 SoilGrids", f"六层同为零的原生像元数：{zero}",
            done=len(bounds), total=len(bounds), unit="格点")
-    terrain_rows=dem_values(terrain, bounds, minimum, report, workers=workers)
+    terrain_rows=dem_values(terrain, bounds, minimum, report, workers=workers,geometries=geometries)
     return [dict(grid_id=g["grid_id"],**a,**b) for g,a,b in zip(grid,soil_rows,terrain_rows)]

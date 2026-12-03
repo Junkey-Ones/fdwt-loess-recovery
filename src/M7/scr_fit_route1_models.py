@@ -147,7 +147,7 @@ def dependence(rows, design, outcome, beta, family, blocks, weights=None):
     return inverse @ (meats[0]+meats[1]-meats[2]) @ inverse
 
 
-def margins(names, x, beta, family, time, deep_levels, weights=None):
+def margins(names, x, beta, family, time, deep_levels, weights=None, exposure_levels=(0.0, 1.0)):
     """计算 LAI 相差一个样本标准差时的平均预测和差值。"""
     lai = names.index("LAI_trend")
     deep = names.index("deep_SM_pre4_percentile")
@@ -155,7 +155,7 @@ def margins(names, x, beta, family, time, deep_levels, weights=None):
     output = []
     for level in deep_levels:
         predictions = []
-        for exposure in (0.0, 1.0):
+        for exposure in exposure_levels:
             changed = x.copy()
             changed[:, [lai, deep, interaction]] = (exposure, level, exposure*level)
             eta = changed @ beta[:x.shape[1]]
@@ -266,8 +266,13 @@ def lag_intervals(events, lag_summary, blocks, superblocks, params):
 
 
 def fit_route1_models(events, exposures, risk, blocks, superblocks, params, identity, report=None,
-                      *, selection=None, exploratory=False, sample_mode="event"):
+                      *, selection=None, exploratory=False, sample_mode="event", fixed_lai_reference=None,
+                      point_only=False,point_marginals=False, capture_calibration_reference=False):
     """拟合冻结的 Q2／Q3 主模型，保留门槛、区间和家族检验。"""
+    if point_only and not exploratory:
+        raise ValueError("仅点估计模式只能用于探索性模型。")
+    if point_marginals and not point_only:
+        raise ValueError("仅点估计边际结果要求启用点估计模式。")
     by_id = {row["episode_id"]: row for row in exposures}
     histories = defaultdict(list)
     for row in risk:
@@ -288,6 +293,8 @@ def fit_route1_models(events, exposures, risk, blocks, superblocks, params, iden
                   for outcome in ("RR", "delta_SMP")]
     for domain, family, outcome, sample in (("recovery_risk", "cloglog", "recovery_event", rows),
                                              ("fr", "logit", "F_R", fr)):
+        if params.get("q3_vertical"):
+            continue
         for model, terms in (("L", ["LAI_trend", "LAI_base"]), ("D", ["deep_SM_pre4_percentile"]),
                              ("I", ["LAI_trend", "LAI_base", "deep_SM_pre4_percentile"])):
             test = {"L": f"lai_trend_{domain}", "I": f"lai_trend_deep_{domain}"}.get(model)
@@ -299,8 +306,10 @@ def fit_route1_models(events, exposures, risk, blocks, superblocks, params, iden
                   for outcome in ("RR", "delta_SMP")
                   for model, terms in (("L", ["LAI_trend", "LAI_base"]), ("D", ["deep_SM_pre4_percentile"]),
                                        ("I", ["LAI_trend", "LAI_base", "deep_SM_pre4_percentile"]))]
-    manifests, coefficients, marginal, uncertainty, year_sensitivity = [], [], [], [], []
+    manifests, coefficients, marginal, uncertainty, year_sensitivity, fixed_marginal = [], [], [], [], [], []
     for spec in models:
+        if params.get("q3_vertical") and spec[1] == "Q3":
+            continue
         if selection == "q2_mean" and spec[1] != "Q2":
             continue
         if selection == "q3" and spec[1] != "Q3":
@@ -317,7 +326,12 @@ def fit_route1_models(events, exposures, risk, blocks, superblocks, params, iden
             report("拟合预设模型", spec[0])
         fit_one_model(spec, histories, core, blocks, superblocks, params, identity,
                       manifests, coefficients, marginal, uncertainty, report=report,
-                      year_sensitivity=year_sensitivity, sample_mode=sample_mode)
+                      year_sensitivity=year_sensitivity, sample_mode=sample_mode,
+                      fixed_lai_reference=fixed_lai_reference, fixed_marginal=fixed_marginal,
+                      point_only=point_only,point_marginals=point_marginals,
+                      capture_calibration_reference=capture_calibration_reference)
+    from src.M7.scr_accept_route1 import model_publication
+    model_publication(manifests, coefficients, marginal, clear=True)
     if exploratory:
         for row in manifests:
             if row["inference_level"] == "formal":
@@ -327,13 +341,18 @@ def fit_route1_models(events, exposures, risk, blocks, superblocks, params, iden
         for test, p in zip(tests, holm([lookup.get(test, {}).get("p_raw") for test in tests])):
             if test in lookup:
                 lookup[test]["p_holm"] = p
-    return {"model_fit_manifest": manifests, "model_result": coefficients, "model_marginal": marginal,
+    model_publication(manifests, coefficients, marginal)
+    result={"model_fit_manifest": manifests, "model_result": coefficients, "model_marginal": marginal,
             "route1_model_uncertainty": uncertainty, "route1_year_wild_sensitivity": year_sensitivity}
+    if fixed_lai_reference is not None:
+        result["fixed_lai_marginal"]=fixed_marginal
+    return result
 
 
 def fit_one_model(spec, histories, core, blocks, superblocks, params, identity,
                   manifests, coefficients, marginal, uncertainty, report=None, year_sensitivity=None,
-                  sample_mode="event"):
+                  sample_mode="event", fixed_lai_reference=None, fixed_marginal=None,point_only=False,
+                  point_marginals=False, capture_calibration_reference=False):
     """执行单个预设模型及其两个依赖性区间。"""
     analysis, question, family, outcome, terms, candidates, test = spec
     rows = [row for row in candidates if blocks.get(row["grid_id"]) is not None
@@ -380,7 +399,21 @@ def fit_one_model(spec, histories, core, blocks, superblocks, params, identity,
                   convergence_status="not_attempted", support_gate="insufficient_support",
                   inference_level="descriptive_only", random_seed_id=params["random"]["seed_id"],
                   run_id=identity.get("run_id"), code_hash=identity.get("code_hash"))
+    if capture_calibration_reference and analysis.endswith("_I"):
+        reference = None
+        if n >= 2:
+            lai = np.asarray([row["LAI_trend"] for row in rows], dtype=float)
+            deep = np.asarray([row["deep_SM_pre4_percentile"] for row in rows], dtype=float)
+            lai_sd, deep_sd = float(np.std(lai, ddof=1)), float(np.std(deep, ddof=1))
+            if lai_sd > 0 and deep_sd > 0:
+                reference = dict(lai_start=float(np.mean(lai)), lai_end=float(np.mean(lai)+lai_sd),
+                    deep={f"P{q*100:g}": float(np.quantile(deep, q))
+                          for q in params["route1"]["deep_marginal_quantiles"]})
+        status["calibration_reference"] = reference
     manifests.append(status)
+    # 依据实际进入模型的事件，而非候选表或共同样本总集，登记地类构成。
+    status["land_cover_counts"] = json.dumps(dict(sorted(Counter(
+        str(row.get("land_cover") or "unknown") for row in rows).items())),ensure_ascii=False)
     cover_blocks = defaultdict(set)
     if "land_cover" in core:
         for row, block in zip(rows, spatial):
@@ -477,6 +510,24 @@ def fit_one_model(spec, histories, core, blocks, superblocks, params, identity,
     if beta is None:
         return
     status["inference_level"] = "point_estimate"
+    if point_only:
+        status["inference_warning"]="探索性扰动仅计算点估计，未请求空间自举和区间"
+        for name,value in zip(names,beta):
+            coefficients.append(dict(analysis_id=analysis,term=name,
+                scale="original" if family in ("median","mean") else "link",estimate=float(value),
+                standardization=(f"mean={scales[name][0]};sd={scales[name][1]}" if name in scales else None)))
+        if point_marginals and analysis.endswith("_I") and (time is None or max(step)==horizon):
+            quantiles=params["route1"]["deep_marginal_quantiles"]
+            levels=np.quantile(x[:,names.index("deep_SM_pre4_percentile")],quantiles)
+            values=margins(names,x,beta,family,time,levels,event_weights)
+            center,spread=scales["deep_SM_pre4_percentile"]
+            for quantile,level,value in zip(quantiles,levels,values):
+                marginal.append(dict(analysis_id=analysis,LAI_reference="plus_1sd",
+                    deep_reference=f"P{quantile*100:g}",deep_reference_value=float(center+spread*level),
+                    probability_difference=float(value[2]) if family=="logit" else None,
+                    risk_difference=float(value[2]) if family=="cloglog" else None,
+                    scale="cumulative_recovery" if family=="cloglog" else "probability"))
+        return
     spatial_ids = {name: i for i, name in enumerate(sorted(set(spatial)))}
     codes = np.array([spatial_ids[name] for name in spatial])
     model_rows = [rows[i] for i in event_index]
@@ -492,6 +543,17 @@ def fit_one_model(spec, histories, core, blocks, superblocks, params, identity,
     marginal_identified = time is None or max(step) == horizon
     use_margins = len(deep) > 0 and marginal_identified
     predicted = margins(names, x, beta, family, time, deep, event_weights) if use_margins else None
+    reference=(fixed_lai_reference or {}).get(analysis)
+    if use_margins and reference is not None and fixed_marginal is not None:
+        start,end=reference
+        center,spread=scales["LAI_trend"]
+        levels=((start-center)/spread,(end-center)/spread)
+        fixed=margins(names,x,beta,family,time,deep,event_weights,exposure_levels=levels)
+        deep_center,deep_spread=scales["deep_SM_pre4_percentile"]
+        fixed_marginal.extend(dict(analysis_id=analysis,deep_reference=f"P{quantile*100:g}",
+            deep_reference_value=float(deep_center+deep_spread*level),lai_reference_start=float(start),
+            lai_reference_end=float(end),estimate=float(value[2]))
+            for quantile,level,value in zip(quantiles,deep,fixed))
     rng = np.random.default_rng(params["random"]["seed"])
     draws, margin_draws = [], []
     repetitions = params["block"]["bootstrap_n"]

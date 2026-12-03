@@ -85,6 +85,9 @@ tables:
     - next_t_abs
     primary_key:
     - t_abs
+  study_area_sample_flow:
+    columns: [study_area, n_grid_before, n_grid_after, n_grid_excluded, n_grid_partial, area_before_km2, area_after_km2, area_excluded_km2]
+    primary_key: [study_area]
   grid_manifest:
     columns:
     - grid_version
@@ -92,6 +95,9 @@ tables:
     - lon
     - lat
     - area_km2
+    - grid_total_area_km2
+    - study_area_fraction
+    - study_geometry_wkb
     - boundary_include
     - block_id
     - superblock_id
@@ -111,6 +117,9 @@ tables:
     - support_id
     - sm_0_100_mm
     - sm_deep_mm
+    - sm_l1_mm
+    - sm_l2_mm
+    - sm_l3_mm
     - p_mm
     - et_loss_mm
     - pet_loss_mm
@@ -142,6 +151,9 @@ tables:
     - n_days
     - sm_0_100_mm
     - sm_deep_mm
+    - sm_l1_mm
+    - sm_l2_mm
+    - sm_l3_mm
     - p_mm
     - p_mm_per_day
     - p_5day_equivalent_mm
@@ -280,6 +292,11 @@ tables:
     - sm_0_100_mm
     - smp
     - sm_rank_n
+    - deep_smp
+    - sm_l1_smp
+    - sm_l2_smp
+    - sm_l3_smp
+    - deep_rank_n
     - p_mm
     - p_mm_per_day
     - p_5day_equivalent_mm
@@ -294,6 +311,9 @@ tables:
     - balance_p
     - w
     - sm_deep_mm
+    - sm_l1_mm
+    - sm_l2_mm
+    - sm_l3_mm
     - valid_native_area_frac
     - qc_status
     - missing_reason
@@ -305,6 +325,21 @@ tables:
     - support_id
     - phenology_mode
     - clim_version
+  event_vertical_state:
+    columns: [episode_id, deep_smp_min, deep_smp_end, dry_at_end, continuously_dry_at_end, followup_observed, release_time, sustained_observed, sustained_release, next_start_offset, followup_status, early_extreme, storage_change_mm, prior_precip_mm]
+    primary_key: [episode_id]
+  event_vertical_cohort:
+    columns: [episode_id, grid_id, block_id, year, cluster_year, season_sin, season_cos, smp_min, land_cover, condition_a, risk_eligible, deep_smp_min, deep_smp_end, dry_at_end, continuously_dry_at_end, followup_observed, release_time, sustained_observed, sustained_release, next_start_offset, followup_status, early_extreme, storage_change_mm, prior_precip_mm]
+    primary_key: [episode_id]
+  q3_vertical_estimates:
+    columns: [estimand, followup, estimate, unit, n_eligible, n_used, n_block, n_eff, n_at_risk, n_dry, n_unknown, unknown_bound_low, unknown_bound_high, n_exposed, n_unexposed, n_year, space_ci_low, space_ci_high, cluster_ci_low, cluster_ci_high, bootstrap_success, ci_low, ci_high, interval_method]
+    primary_key: [estimand, followup]
+  q3_vertical_sample_flow:
+    columns: [estimand, step, selection, n_before, n_after, n_grid, n_block, n_year]
+    primary_key: [estimand, step]
+  q3_cross_product:
+    columns: [product_combo, soil_product, precip_product, depth_top_cm, depth_bottom_cm, n_matched_grid, n_matched_event, n_known_exposure, support_status, estimand, followup, estimate, unit, n_eligible, n_used, n_block, n_eff, n_at_risk, n_dry, n_unknown, unknown_bound_low, unknown_bound_high, n_exposed, n_unexposed, n_year, space_ci_low, space_ci_high, cluster_ci_low, cluster_ci_high, bootstrap_success, ci_low, ci_high, interval_method]
+    primary_key: [product_combo, estimand, followup]
   event_master:
     columns:
     - episode_id
@@ -482,6 +517,11 @@ tables:
     - annual_valid
     - strict_qc_flag
     - exclusion_reason
+    - denoise_method
+    - denoise_version
+    - denoise_params_hash
+    - denoise_status
+    - baseline_annual_mean
     primary_key:
     - grid_id
     - year
@@ -539,6 +579,10 @@ tables:
     - exposure_complete_D
     - exposure_complete_I
     - core_covariate_missing_reason
+    - denoise_method
+    - denoise_version
+    - denoise_params_hash
+    - denoise_status
     primary_key:
     - episode_id
     - exposure_version
@@ -745,6 +789,7 @@ tables:
     - bootstrap_success
     - bootstrap_requested
     - bootstrap_failure_counts
+    - land_cover_counts
     - land_cover_block_counts
     - bootstrap_category_support_ceiling
     - inference_warning
@@ -887,7 +932,7 @@ tables:
     primary_key: [product_combo]
 
   sensitivity_model_manifest:
-    columns: [outcome_sd, weight_kish, sensitivity, analysis_id, run_id, estimand, question, model_family, model_code, outcome, exposure_version, definition_id, product, support_id, sample_start_year, sample_end_year, formula, link_function, n_event, n_before, n_exposure, cluster_size_median, cluster_size_p95, cluster_size_max, max_cluster_share, n_outcome, n_nonoutcome, n_block, n_superblock, n_resampling_block, n_year, resampling_unit, support_count_basis, n_eff, epv, conservative_epv, convergence_status, bootstrap_success, bootstrap_requested, bootstrap_failure_counts, land_cover_block_counts, bootstrap_category_support_ceiling, inference_warning, separation_flag, support_gate, inference_level, model_object_path, random_seed_id, code_hash]
+    columns: [outcome_sd, weight_kish, sensitivity, analysis_id, run_id, estimand, question, model_family, model_code, outcome, exposure_version, definition_id, product, support_id, sample_start_year, sample_end_year, formula, link_function, n_event, n_before, n_exposure, cluster_size_median, cluster_size_p95, cluster_size_max, max_cluster_share, n_outcome, n_nonoutcome, n_block, n_superblock, n_resampling_block, n_year, resampling_unit, support_count_basis, n_eff, epv, conservative_epv, convergence_status, bootstrap_success, bootstrap_requested, bootstrap_failure_counts, land_cover_counts, land_cover_block_counts, bootstrap_category_support_ceiling, inference_warning, separation_flag, support_gate, inference_level, model_object_path, random_seed_id, code_hash]
     primary_key: [sensitivity, analysis_id]
 
   sensitivity_model_result:
@@ -942,3 +987,114 @@ tables:
   dfai_distribution:
     columns: [branch, domain, domain_id, metric, statistic, n_candidate, n_event, n_missing, n_block, n_eff, n_year, estimate, q25, q75, bootstrap_ci_low, bootstrap_ci_high, block_year_ci_low, block_year_ci_high, ci_low, ci_high, bootstrap_success, bootstrap_requested, bootstrap_method, ci_method, status, limitation, population]
     primary_key: [branch, domain, domain_id, metric, statistic]
+
+  lai_exposure_loss_stratum:
+    columns: [year, land_cover, block_id, n_event, n_in_period, n_window, n_window_clusters, n_baseline_lai_computable, n_candidate_lai_computable, n_baseline_covariate_excluded, n_candidate_covariate_excluded, n_baseline_complete_L, n_baseline_clusters, n_candidate_complete_L, n_candidate_clusters, n_lost_after_denoise, n_gained_after_denoise, analysis_role]
+    primary_key: [year, land_cover, block_id]
+  lai_quality_audit:
+    columns: [grid_id, year, block_id, land_cover, qa_rejected_fraction, aerosol_fraction, saturated_fraction, stddev_available_fraction, missing_file_slot_fraction, stddev_mean, stddev_area_slot_histogram, stddev_special_area_slot_histogram, stddev_missing_field_area_slots, longest_gap_area_mean, annual_observed_area_slot_fraction, active_observed_area_day_fraction, monthly_observed_fraction, temporal_coverage, spatial_coverage, failed_area_fraction, clipped_observations_area_mean, denoise_status, denoise_method, denoise_version, denoise_params_hash]
+    primary_key: [grid_id, year]
+  lai_denoise_failure:
+    columns: [grid_id, year, tile, pixel_id, area_m2, n_observed, n_failed, n_failed_short, n_failed_rank, n_failed_numerical, denoise_method, denoise_version, denoise_params_hash]
+    primary_key: [grid_id, year, tile, pixel_id]
+  lai_exposure_stability:
+    columns: [grid_id, year, phenology_mode, omitted_year, full_trend, leave_one_trend, sign_changed, analysis_role]
+    primary_key: [grid_id, year, phenology_mode, omitted_year]
+  lai_exposure_support_audit:
+    columns: [grid_id, year, phenology_mode, n_lai_years, n_phenology_rows, n_fallback_years, n_valid_phenology_before_event, n_valid_phenology_event_or_later, fallback_may_use_later_phenology, threshold_may_use_later_phenology, landcover_mask_may_use_later_years, analysis_role]
+    primary_key: [grid_id, year, phenology_mode]
+
+  event_exposure_baseline:
+    columns:
+    - episode_id
+    - exposure_version
+    - grid_id
+    - year
+    - window_start_year
+    - window_end_year
+    - window_years
+    - LAI_base
+    - LAI_trend
+    - LAI_in_exposure_period
+    - LAI_n_valid_years
+    - LAI_full_window
+    - LAI_window_eligible
+    - LAI_required_valid_years
+    - LAI_valid_years
+    - LAI_valid_year_span
+    - LAI_exposure_cluster
+    - LAI_missing_reason
+    - NDVI_base
+    - NDVI_trend
+    - NDVI_n_valid_years
+    - NDVI_missing_reason
+    - deep_SM_pre4
+    - deep_SM_pre4_percentile
+    - deep_SM_pre4_z
+    - deep_window_start_tabs
+    - deep_window_end_tabs
+    - deep_missing_reason
+    - shallow_SM_pre4
+    - shallow_SM_pre4_percentile
+    - annual_p_mean_mm
+    - apr_sep_t2m_mean_c
+    - sand_0_30
+    - clay_0_30
+    - elevation_m
+    - slope_deg
+    - land_cover
+    - pentad_sin
+    - pentad_cos
+    - year_centered_2000
+    - active_window_length_L
+    - exposure_complete_L
+    - exposure_complete_D
+    - exposure_complete_I
+    - core_covariate_missing_reason
+    - denoise_method
+    - denoise_version
+    - denoise_params_hash
+    - denoise_status
+    primary_key:
+    - episode_id
+    - exposure_version
+
+  lai_validation_series:
+    columns: [sample_id, grid_id, block_id, land_cover, year, raw_values, pentad_weights, active_pentads]
+    primary_key: [sample_id, year]
+  lai_validation_manifest:
+    columns: [sample_id, grid_id, block_id, land_cover, tile, pixel_id, area_m2]
+    primary_key: [sample_id]
+  lai_denoise_validation:
+    columns: [sample_id, grid_id, block_id, land_cover, year, split, phase, candidate, gap_slots, mask_fraction, reference_annual, reference_temporal_coverage, masked_temporal_coverage, estimated_annual, annual_error, status, reference_type, n_failed_slots, n_failed_short, n_failed_rank, n_failed_numerical, n_hidden_requested, n_hidden, n_hidden_predicted, hidden_mae, hidden_squared_error_sum, hidden_signed_error_sum, hidden_residual_values]
+    primary_key: [sample_id, year, candidate, gap_slots, mask_fraction]
+  lai_denoise_gate:
+    columns: [candidate, split, phase, valid_years_required, n_requested, n_reference_ineligible, n_original_ineligible, n_original_unknown, n_paired, computable_fraction, n_trend_requested, n_trend_paired, trend_computable_fraction, annual_rmse, baseline_annual_rmse, trend_rmse, baseline_trend_rmse, annual_improvement_ci_low, trend_improvement_ci_low, strata_diagnostics, preliminary_pass, preliminary_failure_reasons, synthetic_jump_mae, synthetic_jump_error_tail, synthetic_failures, synthetic_pass, release_status]
+    primary_key: [candidate, split, phase, valid_years_required]
+  route1_denoise_sample_summary:
+    columns: [analysis_role, n_event, n_exposure, n_block, n_year, land_cover_counts, n_event_common_L, n_event_common_I, baseline_lai_mean, candidate_lai_mean, baseline_lai_sd, candidate_lai_sd, baseline_trend_mean, candidate_trend_mean, baseline_trend_sd, candidate_trend_sd]
+    primary_key: [analysis_role]
+  route1_denoise_comparison:
+    columns: [comparison, analysis_id, quantity, term, reference_level, lai_reference_start, lai_reference_end, deep_reference_value, estimate, ci_low, ci_high, scale, standardization, n_event, n_exposure, n_block, n_year, bootstrap_success, bootstrap_requested, bootstrap_failure_counts, convergence_status, inference_level, land_cover_counts, analysis_role]
+    primary_key: [comparison, analysis_id, quantity, term, reference_level]
+  route1_denoise_isolation:
+    columns: [check_id, n_event, n_risk_row, status, analysis_role]
+    primary_key: [check_id]
+  route1_denoise_block_influence:
+    columns: [removed_block, comparison, analysis_id, estimate, estimate_original, estimate_leave_baseline_scale, marginal_effects, n_event, n_block, convergence_status, inference_level, bootstrap_success, bootstrap_requested, bootstrap_failure_counts, analysis_role]
+    primary_key: [removed_block, comparison, analysis_id]
+  denoise_calibration_replicate:
+    columns: [scenario, repetition, simulation_version, analysis_id, truth, estimate, ci_low, ci_high, p_holm, inference_level, convergence_status, n_total_event, n_right_censored, n_missing_censored, n_fr_unknown, n_planned_process, n_interval_matched, n_interval_ambiguous, n_interval_unmatched, n_unmatched_event, n_long_planned, n_long_matched, n_short_planned, n_short_matched, n_paired_lai_trend, paired_lai_trend_bias, paired_lai_trend_rmse, process_outcome_summary, generation_logit_all_status, generation_logit_all_lai, generation_logit_all_interaction, generation_logit_matched_status, generation_logit_matched_lai, generation_logit_matched_interaction, process_mapping_details, n_event, n_exposure, n_block, n_resampling_block, n_year, n_outcome, n_nonoutcome, n_eff, conservative_epv, support_gate, support_failure_reasons, bootstrap_success, bootstrap_requested, bootstrap_failure_counts, annual_requested, annual_failure_details, m1_files_checked, qa_total, qa_accepted, qa_rejected, marginal_calibration, generative_model]
+    primary_key: [scenario, repetition, analysis_id]
+  denoise_calibration_summary:
+    columns: [scenario, simulation_version, analysis_id, n_replicates, n_timed_repetitions, compute_elapsed_seconds, n_fitted, fit_rate, fit_rate_mcse, n_truth, n_truth_unavailable, n_point, n_interval, bias, bias_mcse, rmse, rmse_mcse, coverage, coverage_conservative, coverage_lower_one_sided, coverage_mcse, coverage_gate, n_inference_failed, fwer_conservative, fwer_upper_one_sided, fwer_mcse, fwer_gate, end_to_end_gate, analysis_role]
+    primary_key: [scenario, analysis_id]
+  lai_native_stacks:
+    columns: [grid_id, year, block_id, phenology_mode, pixel_ids, areas, stack, weights, active, annual_valid]
+    primary_key: [grid_id, year]
+  route1_measurement_sensitivity:
+    columns: [mode, scale, repetition, analysis_id, term, estimate, estimate_original, standardization, n_event, n_exposure, n_block, convergence_status, inference_level, bootstrap_success, bootstrap_requested, bootstrap_failure_counts, annual_requested, annual_failure_details, analysis_role]
+    primary_key: [mode, scale, repetition, analysis_id]
+  route1_measurement_summary:
+    columns: [mode, scale, analysis_id, n_requested, n_success, n_failed, failure_types, median, low, high, analysis_role]
+    primary_key: [mode, scale, analysis_id]
