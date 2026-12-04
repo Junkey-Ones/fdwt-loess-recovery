@@ -462,7 +462,9 @@ robustness:
 review:
   minimum_events: 30
 q3_vertical:
-  revision: q3_vertical_20261203
+  extended_followup: [12, 18, 36]
+  ai_breaks: [0.05, 0.20, 0.50, 0.65]
+  revision: q3_vertical_extended_20261203
   amendment: docs/论文方向与构想/Q3转向实施计划_深层土壤水响应.md
   dry_percentile: 20
   exposure_end: 2

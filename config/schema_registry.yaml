@@ -304,6 +304,8 @@ tables:
     - p95_n
     - p_nonzero_n
     - p95_usable
+    - runoff_surface_mm
+    - pet_loss_mm
     - et_loss_mm
     - runoff_mm
     - balance_mm
@@ -326,17 +328,29 @@ tables:
     - phenology_mode
     - clim_version
   event_vertical_state:
-    columns: [episode_id, deep_smp_min, deep_smp_end, dry_at_end, continuously_dry_at_end, followup_observed, release_time, sustained_observed, sustained_release, next_start_offset, followup_status, early_extreme, storage_change_mm, prior_precip_mm]
+    columns: [episode_id, deep_smp_min, deep_smp_end, dry_at_end, continuously_dry_at_end, followup_observed, release_time, sustained_observed, sustained_release, next_start_offset, followup_status, storage_endpoint_status, early_p_mm, window_p_mm, early_extreme, storage_change_mm, prior_precip_mm]
     primary_key: [episode_id]
   event_vertical_cohort:
-    columns: [episode_id, grid_id, block_id, year, cluster_year, season_sin, season_cos, smp_min, land_cover, condition_a, risk_eligible, deep_smp_min, deep_smp_end, dry_at_end, continuously_dry_at_end, followup_observed, release_time, sustained_observed, sustained_release, next_start_offset, followup_status, early_extreme, storage_change_mm, prior_precip_mm]
+    columns: [episode_id, grid_id, block_id, year, cluster_year, season_sin, season_cos, smp_min, land_cover, condition_a, risk_eligible, deep_smp_min, deep_smp_end, dry_at_end, continuously_dry_at_end, followup_observed, release_time, sustained_observed, sustained_release, next_start_offset, followup_status, storage_endpoint_status, early_p_mm, window_p_mm, early_extreme, storage_change_mm, prior_precip_mm]
     primary_key: [episode_id]
   q3_vertical_estimates:
     columns: [estimand, followup, estimate, unit, n_eligible, n_used, n_block, n_eff, n_at_risk, n_dry, n_unknown, unknown_bound_low, unknown_bound_high, n_exposed, n_unexposed, n_year, space_ci_low, space_ci_high, cluster_ci_low, cluster_ci_high, bootstrap_success, ci_low, ci_high, interval_method]
     primary_key: [estimand, followup]
   q3_vertical_sample_flow:
-    columns: [estimand, step, selection, n_before, n_after, n_grid, n_block, n_year]
+    columns: [estimand, step, selection, n_excluded, n_before, n_after, n_grid, n_block, n_year]
     primary_key: [estimand, step]
+  q3_extended_event:
+    columns: [episode_id, grid_id, block_id, land_cover, ai, ai_zone, initial_dry, dry_at_end, onset_step, onset_status, cross_year_minimum, cross_year_recovery, overlap_pentads, storage_endpoint_status, year, followup_target_year, early_extreme, fr_pre_sync, early_p_mm, window_p_mm, surface_runoff_mm, storage_change_mm]
+    primary_key: [episode_id]
+  q3_extended_curve:
+    columns: [stratum, level, anchor, subgroup, definition, step, n_event, n_grid, n_block, n_eff, n_at_risk, n_released, n_missing, n_series_end, n_next_event, n_window_end, probability, median_step, restricted_mean, ci_low, ci_high]
+    primary_key: [stratum, level, anchor, subgroup, definition, step]
+  q3_extended_summary:
+    columns: [stratum, level, exposure, arm, metric, estimate, n_used, n_grid, n_block, n_eff, n_exposed, n_unexposed, ci_low, ci_high]
+    primary_key: [stratum, level, exposure, arm, metric]
+  q3_product_pairs:
+    columns: [comparison, sample, product_combo, estimand, followup, estimate, n_used, n_exposed, n_unexposed, ci_low, ci_high, interval_method]
+    primary_key: [comparison, sample, product_combo, estimand, followup]
   q3_cross_product:
     columns: [product_combo, soil_product, precip_product, depth_top_cm, depth_bottom_cm, n_matched_grid, n_matched_event, n_known_exposure, support_status, estimand, followup, estimate, unit, n_eligible, n_used, n_block, n_eff, n_at_risk, n_dry, n_unknown, unknown_bound_low, unknown_bound_high, n_exposed, n_unexposed, n_year, space_ci_low, space_ci_high, cluster_ci_low, cluster_ci_high, bootstrap_success, ci_low, ci_high, interval_method]
     primary_key: [product_combo, estimand, followup]

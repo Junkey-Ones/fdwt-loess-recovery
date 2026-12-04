@@ -10,6 +10,7 @@
 """
 from pathlib import Path
 from types import SimpleNamespace
+import json
 
 import pytest
 
@@ -126,3 +127,50 @@ def test_reject_invalid_paths_and_active_run(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "lstat", lstat)
     with pytest.raises(ValueError, match="目录联接"):
         mx.preview(tmp_path, ALIAS)
+
+
+def test_inherited_runs_must_be_removed_before_source(tmp_path):
+    """保留继承分支时阻止删除来源，批量清理按分支到来源的顺序执行。"""
+    write_index(tmp_path, (ALIAS, OTHER))
+    fixture_paths(tmp_path, ALIAS)
+    fixture_paths(tmp_path, OTHER)
+    manifest = tmp_path / "logs" / OTHER / "upstream_inheritance.json"
+    manifest.write_text(json.dumps({"source_alias": ALIAS}), encoding="utf-8")
+    with pytest.raises(ValueError, match="仍有分析分支依赖"):
+        mx.cleanup(tmp_path, mx.preview(tmp_path, ALIAS), recycler(tmp_path))
+    move = lambda path: path.rename(tmp_path / "test_bin" / str(len(list((tmp_path / "test_bin").iterdir()))))
+    result = mx.recycle_selected(tmp_path, [ALIAS, OTHER], lambda _: True, move)
+    assert result == [(OTHER, ""), (ALIAS, "")]
+    assert not mx.list_runs(tmp_path)
+
+
+def test_main_dispatches_mx_without_analysis(monkeypatch):
+    """高级入口单独选择 MX 时直接打开清理面板。"""
+    from workflow import run_module
+    monkeypatch.setattr(mx, "main", lambda: 0)
+    assert run_module.main(["MX"]) == 0
+    assert run_module.main(["MX", "M7"]) == 2
+
+
+def test_local_audit_is_discovered_and_recycled(tmp_path):
+    """研究区本地审计属于运行枝干，预览与清理均包含。"""
+    write_index(tmp_path, ())
+    audit = tmp_path / "metadata/local" / ALIAS
+    audit.mkdir(parents=True)
+    (audit / "study_area_audit.json").write_text("{}", encoding="utf-8")
+    assert mx.list_runs(tmp_path) == [(ALIAS, "")]
+    assert mx.preview(tmp_path, ALIAS).paths == (audit,)
+    mx.cleanup(tmp_path, mx.preview(tmp_path, ALIAS), recycler(tmp_path))
+    assert not audit.exists()
+
+
+def test_wizard_offers_mx_without_run_alias(monkeypatch):
+    """主向导选择 MX 后直接返回，不要求输入运行参数。"""
+    from argparse import Namespace
+    from workflow.run_module import DEFAULT_CONFIG, wizard
+    class Panel:
+        navigation = False
+        def menu(self, prompt, choices, *args, **kwargs):
+            assert any(row[0] == "MX" for row in choices)
+            return "MX"
+    assert wizard(Namespace(config_path=DEFAULT_CONFIG), Panel()).modules == ["MX"]

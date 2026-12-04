@@ -305,11 +305,18 @@ def test_m0_m1_m2_handoff(tmp_path, monkeypatch, native_support, variant):
         native_file.write_bytes(b"changed")
     else:
         support.write_text("[]", encoding="utf-8")
-    with pytest.raises(ValueError, match="哈希不符|输入已变化"):
-        runner.run_module("full", **options)
+    if not native_support:
+        with pytest.raises(ValueError, match="哈希不符|输入已变化"):
+            runner.run_module("full", **options)
+    else:
+        # 已冻结模块的原始数据不再重新读取；交接产物仍核验。
+        assert runner.run_module("full", **options)["module_status"]["M3"] == "passed"
     with (tmp_path / entries[0][0]).open("ab") as raw:
         raw.write(b"changed")
-    with pytest.raises(ValueError, match="原始文件哈希"):
+    assert runner.run_module("M2", **options)["module_status"]["M2"] == "passed"
+    with (out / "grid_manifest.parquet").open("ab") as frozen_file:
+        frozen_file.write(b"changed")
+    with pytest.raises(ValueError, match="产物哈希不符"):
         runner.run_module("M2", **options)
 
 

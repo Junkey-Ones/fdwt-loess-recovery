@@ -213,9 +213,6 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
     from src.M7.scr_fit_recovery_risk import recovery_time_baseline
     from src.M7.scr_fit_route1_models import fit_route1_models, lag_intervals, summarize_fr_support
     from src.M7.scr_model_sensitivity import TABLES as SENSITIVITY_TABLES, fit_sensitivity
-    from src.M8.scr_encode_exits import encode_exits
-    from src.M8.scr_describe_exits import cumulative_incidence, sample_audit
-    from src.M8.scr_fit_cause_specific import fit_cause_specific
     from src.M9.scr_match_events import match_grid_events
     def read(name, columns=None, *, events=None):
         if events is not None and not events:
@@ -469,6 +466,10 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
             from src.M7.scr_vertical_estimates import estimate_vertical, vertical_sample_flow
             cohort = read("event_vertical_cohort")
             result["q3_vertical_estimates"] = estimate_vertical(cohort, params)
+            details["q3_model_status"] = [dict(estimand=r["estimand"], followup=r["followup"],
+                status="interval_released" if r["ci_low"] is not None and r["ci_high"] is not None else r["interval_method"],
+                interval_method=r["interval_method"], n_used=r["n_used"], n_block=r["n_block"], n_eff=r["n_eff"],
+                bootstrap_success=r["bootstrap_success"]) for r in result["q3_vertical_estimates"]]
             result["q3_vertical_sample_flow"] = vertical_sample_flow(cohort, params)
         result["route1_denoise_comparison"] = []
         result["route1_denoise_sample_summary"] = []
@@ -698,48 +699,21 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
                [details["q1_recovery_risk"], *details["q1_recovery_risk_sensitivity"].values()]):
             details["pending"].append("Q1部分候或随访期的空间自举区间未通过支撑门槛")
     elif module == "M8":
-        blocks = {row["grid_id"]: row["block_id"] for row in read("grid_manifest")}
+        from src.M8.scr_extend_vertical import extend_vertical
         events = read("event_master")
-        series = read("grid_pentad", [*series_keys, "smp", "p_mm", "p95_mm", "p95_usable"], events=events)
-        emit(progress, "M8", "编码退出与随访")
-        person, exits, gate = encode_exits(events, series, params, blocks)
-        result.update(route2_person_pentad=person, route2_exit=exits)
-        result["route2_sample_audit"], result["route2_cif"] = [], []
-        result["route2_model_result"] = []
-        settings = params["route2"]
-        gate["sensitivity"] = {}
-        horizons = {"main": settings["h"], **params["sensitivity"]["followup"]}
-        emit(progress, "M8", "样本审计与原因别分析")
-        for version, horizon in horizons.items():
-            if version == "main":
-                followup, outcomes, outcome_gate = person, exits, gate
-            else:
-                followup, outcomes, outcome_gate = encode_exits(
-                    events, series, params, blocks, horizon=horizon, version=version)
-                gate["sensitivity"][version] = outcome_gate
-            audit, support = sample_audit(events, outcomes, blocks, settings)
-            outcome_gate.update(support)
-            result["route2_sample_audit"].extend(
-                dict(row, route2_version=version, H=horizon) for row in audit)
-            if outcome_gate["status"] != "exited":
-                outcome_gate["time_baseline"] = {}
-                for strict in (False, True):
-                    curve = cumulative_incidence(followup, horizon, strict=strict)
-                    result["route2_cif"].extend(
-                        dict(row, route2_version=version, H=horizon, strict=strict)
-                        for row in curve)
-                    model, diagnostics = fit_cause_specific(curve, horizon, settings["time_df"],
-                                                           params["infer"]["epv_min"])
-                    outcome_gate["time_baseline"]["strict" if strict else "main"] = diagnostics
-                    result["route2_model_result"].extend(
-                        dict(row, route2_version=version, H=horizon, strict=strict) for row in model)
-                outcome_gate["reasons"].append("暴露效应及正式区间待验收")
-        status, details = gate["status"], gate
+        columns = ["deep_smp", "p_mm", "pet_loss_mm", "runoff_surface_mm", "year", "pentad"]
+        emit(progress, module, "计算双起点随访、降水水量与分层结果")
+        result = extend_vertical(read("event_vertical_cohort"), event_pentads(events, columns), params)
+        status = "descriptive_only"
+        details["analysis_role"] = "观察性扩展"
     elif module == "M9":
         main = read("event_master")
         vertical = bool(params.get("q3_vertical"))
         if vertical:
             from src.M7.scr_vertical_estimates import estimate_vertical
+            result["q3_product_pairs"] = []
+            reference_cohort = read("event_vertical_cohort")
+            from src.M9.scr_paired_vertical import paired_estimates
             result["q3_cross_product"] = [dict(row, product_combo=plan["product_combo"])
                                           for row in read("q3_vertical_estimates")]
             details["vertical_missing_inputs"] = []
@@ -768,6 +742,7 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
                     cohort = replace_precipitation(main, read("event_vertical_cohort"), rows, params)
                     result["q3_cross_product"].extend(dict(row, product_combo=combo) for row in
                         estimate_vertical(cohort, params) if row["estimand"] == "early_extreme_storage_difference")
+                    result["q3_product_pairs"].extend(paired_estimates(reference_cohort, cohort, plan["product_combo"], combo, params))
                     matched = [r for r in cohort if r["risk_eligible"] and r["rain_support_matched"]]
                     estimate = result["q3_cross_product"][-1]
                     estimate.update(n_matched_grid=len({r["grid_id"] for r in matched}),
@@ -823,6 +798,10 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
                     continue
                 raise ValueError(f"事件匹配需要相同网格与空间支撑：{combo}")
             matches = match_grid_events(main, alternatives, params["robustness"]["match_tolerance"])
+            if vertical and combo.split("__")[0] != plan["product_combo"].split("__")[0] and cohort is not None:
+                pairs = {r["main_episode_id"]:r["alt_episode_id"] for r in matches}
+                result["q3_product_pairs"].extend(paired_estimates(reference_cohort, cohort, plan["product_combo"],
+                                                                   combo, params, pairs))
             n, a, b = len(matches), len(main), len(alternatives)
             result["cross_product_match_summary"].append(dict(
                 product_combo=combo, n_main=a, n_alt=b, n_match=n,
@@ -1047,6 +1026,18 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
             reused = receipt_path.exists()
             if revision and int(module[1:]) < revision_start and not reused:
                 raise ValueError(f"缺少 {module} 冻结回执，无法接续。")
+            receipt = json.loads(receipt_path.read_bytes()) if reused else None
+            saved_inputs = {entry["path"]: entry for entry in receipt["input_files"]} if reused else {}
+
+            def native_input(path):
+                # 已冻结模块使用原始输入的登记哈希；重算时仍完整核验。
+                key = path.relative_to(root).as_posix()
+                if reused:
+                    if key not in saved_inputs:
+                        raise ValueError(f"{module} 原始输入清单已变化，请使用新别名。")
+                    return saved_inputs[key]
+                return item(path)
+
             native = {}
             native_supplements = supplements
             verify_supplement_support(registration, supplements, tables, digest, module,
@@ -1061,9 +1052,10 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
                 if files:
                     native = {"grid_support": files}
                 for done, path in enumerate(files):
-                    emit(progress, module, "核验前置原始数据", f"计算 {path.name} 的 SHA-256",
-                         done=done, total=len(files), unit="文件", operation="校验", path=path)
-                    inputs.append(item(path))
+                    if not reused:
+                        emit(progress, module, "核验前置原始数据", f"计算 {path.name} 的 SHA-256",
+                             done=done, total=len(files), unit="文件", operation="校验", path=path)
+                    inputs.append(native_input(path))
             if module == "M6":
                 from src.M6.scr_prepare_native import native_sources
 
@@ -1078,14 +1070,14 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
                 native = native_sources(root, params, missing)
                 files = [path for paths in native.values() for path in paths]
                 for done, path in enumerate(files):
-                    emit(progress, "M6", "核验前置原始数据", f"计算 {path.name} 的 SHA-256",
-                         done=done, total=len(files), unit="文件", operation="校验", path=path)
-                    inputs.append(item(path))
-                if files:
+                    if not reused:
+                        emit(progress, "M6", "核验前置原始数据", f"计算 {path.name} 的 SHA-256",
+                             done=done, total=len(files), unit="文件", operation="校验", path=path)
+                    inputs.append(native_input(path))
+                if files and not reused:
                     emit(progress, "M6", "核验前置原始数据", "原始文件哈希已计算",
                          done=len(files), total=len(files), unit="文件")
             if reused:
-                receipt = json.loads(receipt_path.read_bytes())
                 if module=="M6" and plan.get("study_area")=="loess_plateau" and plan.get("method_lock_audit"):
                     from src.M6.scr_method_lock import verify_reuse_provenance
                     inputs.extend(verify_reuse_provenance(root,params["lai"]["method_lock"],params,
@@ -1172,15 +1164,10 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
                             for name, filename in route1_reports.items():
                                 atomic_write(stage / filename, csv_bytes(schema[name]["columns"], result[name]))
                         if module == "M8":
-                            atomic_write(stage / "route2_gate.json", json_bytes(details))
-                            for name in ("route2_sample_audit", "route2_cif", "route2_model_result"):
-                                if result[name]:
-                                    atomic_write(stage / f"{name}.csv",
-                                                 csv_bytes(schema[name]["columns"], result[name]))
-                            lines = ["# 路线二出口审计", "", f"状态为 {status}。", "",
-                                     *(f"- {reason}" for reason in details["reasons"])]
-                            atomic_write(stage / "route2_exit_report.md", ("\n".join(lines) + "\n").encode("utf-8"))
+                            for name, rows in result.items():
+                                atomic_write(stage / f"{name}.csv", csv_bytes(schema[name]["columns"], ({k:r.get(k) for k in schema[name]["columns"]} for r in rows)))
                         if module == "M9" and "q3_cross_product" in result:
+                            atomic_write(stage / "q3_product_pairs.csv", csv_bytes(schema["q3_product_pairs"]["columns"], result["q3_product_pairs"]))
                             atomic_write(stage / "q3_cross_product.csv",
                                          csv_bytes(schema["q3_cross_product"]["columns"], result["q3_cross_product"]))
                         if "sample_flow" in result:
@@ -1209,7 +1196,7 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
             statuses[module] = receipt["status"]
             emit(progress, module, "发布交接与报告")
             atomic_write(logs / f"module_io_{module}.json", json_bytes(receipt))
-            update_status(logs, module, receipt["status"])
+            update_status(logs, module, receipt["status"], receipt["details"].get("q3_model_status"))
             stamp = datetime.now(timezone.utc).isoformat()
             event = dict(time=stamp, level="INFO", message=f"{module} 交接状态已登记",
                          status=receipt["status"], runtime=plan.get("runtime"),
@@ -1223,14 +1210,11 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
                 for filename in route1_reports.values():
                     publish_registered_report(root,stage_dir,output / "tables",filename,receipt,digest)
             if module == "M8":
-                for name in ("route2_sample_audit.csv", "route2_cif.csv", "route2_model_result.csv",
-                             "route2_gate.json", "route2_exit_report.md"):
-                    source = stage_dir / name
-                    if source.is_file():
-                        category = "tables" if source.suffix == ".csv" else "reports"
-                        atomic_write(output / category / name, source.read_bytes())
+                for name in ("q3_extended_event", "q3_extended_curve", "q3_extended_summary"):
+                    publish_registered_report(root, stage_dir, output / "tables", f"{name}.csv", receipt, digest)
             state = receipt["status"]
             if module == "M9":
+                publish_registered_report(root, stage_dir, output / "tables", "q3_product_pairs.csv", receipt, digest)
                 publish_registered_report(root, stage_dir, output / "tables", "q3_cross_product.csv", receipt, digest)
             emit(progress, module, "模块结束",
                  state="reused" if reused and state in {"passed", "descriptive_only"} else state)

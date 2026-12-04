@@ -280,7 +280,7 @@ def test_plain_file_change_emits_without_stage_change():
 def test_back_returns_to_previous_question_within_group(monkeypatch):
     """从方案选择退回产品选择，而不是跳出整组。"""
     from workflow.run_module import wizard
-    answers = "1\n2026-11-11_向导退回\n1\n返回\n2\n1\n1\n1\n1\n"
+    answers = "1\n2026-11-11_向导退回\n1\n返回\n1\n2\n1\n1\n1\n1\n"
     monkeypatch.setattr(terminal_panel.sys, "stdin", StringIO(answers))
     with terminal_panel.WizardPanel("测试", "plain") as panel:
         result = wizard(Namespace(config_path=DEFAULT_CONFIG), panel)

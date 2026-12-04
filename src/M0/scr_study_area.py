@@ -99,6 +99,12 @@ def audit_study_area(root, params, selection):
     step = cfg["segmentize_deg"]
     full_area = equal_area_geometry(geo, radius, step).area / 1e6
     inside = equal_area_geometry(clipped, radius, step).area / 1e6
+    west, south, east, north = cfg["rectangle_bbox"]
+    # 角区优先归入东西两侧，四片互斥，可与裁除总面积核对。
+    cuts = {"west": (-180,-90,west,90), "east": (east,-90,180,90),
+            "south": (west,-90,east,south), "north": (west,north,east,90)}
+    removed = {side: equal_area_geometry(geo.intersection(shapely.box(*bounds)), radius, step).area / 1e6
+               for side, bounds in cuts.items()}
     accepted = (option.get("acceptance_status") == "accepted"
                 and option.get("source_status") == "verified"
                 and option.get("license_status") == "verified"
@@ -112,6 +118,7 @@ def audit_study_area(root, params, selection):
                 feature_count=count, validity_before=reasons, validity_after=shapely.is_valid_reason(geo),
                 repair_rule="make_valid_polygon_parts", area_before_source_units=before,
                 area_after_source_units=geometry.area, repair_relative_area_change=(geometry.area-before)/before,
+                outside_by_side_km2=removed, outside_fraction=(full_area-inside)/full_area,
                 full_area_km2=full_area, inside_area_km2=inside, outside_area_km2=full_area-inside,
                 source_status=option.get("source_status", "pending"),
                 license_status=option.get("license_status", "pending"),

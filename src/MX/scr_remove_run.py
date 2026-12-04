@@ -10,6 +10,7 @@
 """
 from contextlib import ExitStack, suppress
 import csv
+import json
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ from workflow.run_module import ROOT, validate_alias
 INDEX = Path("metadata/run_index.csv")
 OUTPUTS = {"outputs_path": Path("outputs"), "logs_path": Path("logs")}
 DATA = {"interim_root": Path("data/interim"), "frozen_root": Path("data/frozen")}
+LOCAL_AUDIT = Path("metadata/local")
 
 
 @dataclass(frozen=True)
@@ -109,7 +111,7 @@ def list_runs(root):
             if stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
                 runs.setdefault(path.name, "")
 
-    for base in OUTPUTS.values():
+    for base in (*OUTPUTS.values(), LOCAL_AUDIT):
         discover(root / base)
     for base in DATA.values():
         for dataset in children(root / base):
@@ -144,6 +146,32 @@ def validate_tree(path):
                 raise ValueError(f"产物含不支持的文件类型：{child}")
 
 
+def dependent_runs(root, alias):
+    """查找仍存在的只读继承分支，避免回收其来源。"""
+    parent = root / "logs"
+    info = checked_path(root, parent, missing=True)
+    if not info:
+        return []
+    result = []
+    for directory in parent.iterdir():
+        try:
+            validate_alias(directory.name)
+        except ValueError:
+            continue
+        manifest = directory / "upstream_inheritance.json"
+        if checked_path(root, manifest, missing=True) is None:
+            continue
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            source = data["source_alias"]
+            validate_alias(source)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise ValueError(f"继承清单无效，无法安全确认清理范围：{manifest}") from error
+        if source.casefold() == alias.casefold() and directory.name != alias:
+            result.append(directory.name)
+    return sorted(result)
+
+
 def preview(root, alias):
     """列出运行别名的已登记和未登记产物，进行只读校验。"""
     validate_alias(alias)
@@ -166,6 +194,7 @@ def preview(root, alias):
         add(root / base)
         if row:
             add(indexed_path(root, row[field], base, alias).parent)
+    add(root / LOCAL_AUDIT)
     for field, base in DATA.items():
         bases = {root / base}
         if row:
@@ -255,6 +284,9 @@ def cleanup(root, plan, recycle=recycle_directory):
             raise ValueError(f"该别名正在运行或清理，或无法获取锁：{plan.alias}") from error
         if preview(root, plan.alias) != plan:
             raise ValueError("清理范围已变化，请重新预览并确认。")
+        dependents = dependent_runs(root, plan.alias)
+        if dependents:
+            raise ValueError(f"仍有分析分支依赖该来源，须先清理分支：{'、'.join(dependents)}")
         try:
             for path, device, inode in plan.directories:
                 info = checked_path(root, path)
@@ -289,7 +321,15 @@ def recycle_selected(root, aliases, confirm, recycle=recycle_directory):
     if not plans or not confirm(plans):
         return None
     results = []
-    for plan in plans:
+    pending = {plan.alias: plan for plan in plans}
+    ordered = []
+    while pending:
+        leaves = [alias for alias in pending if not (set(dependent_runs(root, alias)) & pending.keys())]
+        if not leaves:
+            raise ValueError("所选分析存在循环继承，无法清理。")
+        for alias in leaves:
+            ordered.append(pending.pop(alias))
+    for plan in ordered:
         try:
             cleanup(root, plan, recycle)
         except (OSError, ValueError, csv.Error) as error:

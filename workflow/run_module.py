@@ -360,11 +360,17 @@ def wizard(args, panel):
     def choose_scope():
         target = panel.menu("选择运行范围", (
             ("route1", "路线一主分析", "M0–M7、M9"),
-            ("full", "完整工作流", "M0–M9，包含 M8 路线二"),
+            ("full", "完整工作流", "M0–M9，包含 M8 深层水扩展分析"),
             ("custom", "指定模块", "选择一个或多个模块，自动纳入必需的上游依赖"),
+            ("MX", "MX 清理分析枝干", "查看并移入回收站"),
         ), "full", section="01/05  运行范围")
         args.modules = [target]
+        if target == "MX":
+            return "MX"
         if target == "custom":
+            if hasattr(panel, "select_modules"):
+                args.modules = panel.select_modules(dag["modules"])
+                return
             selected = set()
             while True:
                 choices = tuple((key, f"{'☑' if key in selected else '☐'} {key} {info['name']}", "选择或取消")
@@ -392,7 +398,7 @@ def wizard(args, panel):
         ordered = plan_modules(dag, targets)
         index_path = ROOT / "metadata/run_index.csv"
         candidates = []
-        if not params.get("q3_vertical") and args.new and len(ordered) >= 4 and index_path.is_file():
+        if args.new and len(ordered) >= 4 and index_path.is_file():
             with index_path.open(encoding="utf-8-sig", newline="") as handle:
                 for row in csv.DictReader(handle):
                     alias = row.get("run_alias", "")
@@ -569,6 +575,8 @@ def wizard(args, panel):
             index = 0
             editing = False
         else:
+            if revisit == "MX":
+                return args
             if revisit is not None:
                 index, editing = revisit, revisit != len(steps) - 1
             elif editing:
@@ -590,6 +598,14 @@ def main(argv=None):
     from .runtime import memory_gib, resolve_runtime, runtime_lines
     from .progress import RunProgress
     from threading import Lock
+
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if not raw_args:
+        from .desktop_panel import main as desktop_main
+        return desktop_main()
+    terminal_wizard = raw_args == ["--terminal"]
+    if terminal_wizard:
+        raw_args = []
 
     parser = ChineseParser(description="黄土高原 FD-WT 流水线", formatter_class=ChineseHelp, add_help=False)
     parser._positionals.title = "位置参数"
@@ -614,8 +630,8 @@ def main(argv=None):
     parser.add_argument("--workers", type=int, help="自定义档工作进程上限")
     parser.add_argument("--memory-gib", type=int, help="自定义档内存预算 GiB")
     parser.add_argument("--io-workers", type=int, help="自定义档读盘并发上限")
-    args = parser.parse_args(argv)
-    interactive = not (sys.argv[1:] if argv is None else argv)
+    args = parser.parse_args(raw_args)
+    interactive = terminal_wizard
     try:
         if interactive:
             with WizardPanel("黄土高原 FD-WT · 运行向导") as panel:
@@ -627,6 +643,11 @@ def main(argv=None):
                 key: getattr(args, key) for key in ("workers", "memory_gib", "io_workers")
                 if getattr(args, key) is not None
             }}
+        if args.modules == ["MX"]:
+            from src.MX.scr_remove_run import main as remove_runs
+            return remove_runs()
+        if "MX" in args.modules:
+            raise ValueError("MX 清理须单独选择，不能与分析模块同时执行。")
         meter = RunProgress()
         resources = resolve_runtime(args.runtime)
         effective = resources["effective"]

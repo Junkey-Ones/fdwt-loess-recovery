@@ -51,8 +51,13 @@ def replace_precipitation(events, cohort, batches, params):
                 flags.append(precip_qualifies(dict(p_mm=rain, p95_mm=thresholds.get(p),
                                                   p95_usable=p in thresholds), params["fr"]["min_p_mm"]))
             prior = [series.get(t, (None, None))[1] for t in range(start-width+1, start+1)]
-            replaced.append(dict(by_event[event["episode_id"]], rain_support_matched=True, early_extreme=None if None in flags else any(flags),
+            def rain_sum(begin, stop):
+                values = [series.get(start+t, (None,None))[1] for t in range(begin,stop+1)]
+                return None if None in values else sum(values)
+            replaced.append(dict(by_event[event["episode_id"]], rain_support_matched=True,
+                                 early_p_mm=rain_sum(1,width), window_p_mm=rain_sum(width+1,params["q3_vertical"]["followup"]),
+                                 early_extreme=None if None in flags else any(flags),
                                  prior_precip_mm=None if None in prior else sum(prior)))
     for group in groups.values():
-        replaced.extend(dict(by_event[e["episode_id"]], rain_support_matched=False, early_extreme=None, prior_precip_mm=None) for e in group)
+        replaced.extend(dict(by_event[e["episode_id"]], rain_support_matched=False, early_p_mm=None, window_p_mm=None, early_extreme=None, prior_precip_mm=None) for e in group)
     return replaced

@@ -113,13 +113,16 @@ def frozen_context(root, plan, config_path, params, digest, *, historical=False)
     return record, identity, output, logs, bbox
 
 
-def update_status(logs, module, status):
+def update_status(logs, module, status, models=None):
     """更新当前模块状态。"""
     path = logs / "module_status.csv"
     rows = list(csv.DictReader(StringIO(path.read_text(encoding="utf-8-sig"))))
     for row in rows:
         if row["module_id"] == module:
             row["status"] = status
+    if models is not None:
+        rows = [row for row in rows if not row["module_id"].startswith(module + "/")]
+        rows.extend(dict(module_id=f"{module}/{r['estimand']}/{r['followup']}", status=r["status"]) for r in models)
     atomic_write(path, csv_bytes(("module_id", "status"), rows), replace=True)
 
 
@@ -252,14 +255,16 @@ def run_era5land(root, plan, config_path, params, load_config, progress):
                     raise ValueError(f"M1 原始文件哈希已变化：{path.name}")
 
         started = monotonic()
-        verify_raw("核验原始输入")
         emit(progress, "M2", "核对预处理回执")
         m2 = read_receipt("M2")
         reused_m2 = m2 is not None
         destination = (root / params["output"]["interim"] / "era5land_base" / plan["run_alias"]).resolve()
         if not destination.is_relative_to(root / "data/interim"):
             raise ValueError("M2 路径超出中间数据目录。")
+        if m2 is not None and m2["input_files"] != [file_record(logs / "module_io_M1.json")]:
+            raise ValueError("M2 上游验收回执已变化，请使用新别名。")
         if m2 is None:
+            verify_raw("核验原始输入")
             m1_link = file_record(logs / "module_io_M1.json")
             destination.parent.mkdir(parents=True, exist_ok=True)
             if not destination.exists():

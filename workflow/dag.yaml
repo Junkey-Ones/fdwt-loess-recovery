@@ -7,7 +7,7 @@ modules:
   M5: {name: 恢复与极端降水接续, requires: [M3, M4]}
   M6: {name: 事件前暴露, requires: [M3, M4, M5]}
   M7: {name: 路线一统计, requires: [M3, M4, M5, M6]}
-  M8: {name: 路线二三出口, requires: [M3, M4, M5], optional: [M6]}
+  M8: {name: 深层水扩展分析, requires: [M3, M5, M6, M7]}
   M9: {name: 跨产品稳健性, requires: [M5, M7], optional: [M8]}
 targets:
   route1: [M9]

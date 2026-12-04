@@ -62,11 +62,17 @@ def derive_vertical_state(events, pentads, params):
         flags = [precip_qualifies(series.get(start + step, {}), params["fr"]["min_p_mm"])
                  for step in range(1, early + 1)]
         initial, final = (value(start + step, "sm_deep_mm") for step in (early, horizon))
+        endpoint_status = ("observed" if initial is not None and final is not None else
+                           "series_end" if last_time is not None and start+horizon > last_time and initial is not None
+                           else "missing")
+        early_rain = [value(start+t, "p_mm") for t in range(1,early+1)]
+        later_rain = [value(start+t, "p_mm") for t in range(early+1,horizon+1)]
         prior = [value(start - step, "p_mm") for step in range(early)]
         next_index = bisect_right(starts, event["t_s"])
         next_start = starts[next_index] if next_index < len(starts) else None
         yield dict(episode_id=event["episode_id"], deep_smp_min=baseline, deep_smp_end=terminal,
-                   next_start_offset=None if next_start is None else next_start-start,
+                   storage_endpoint_status=endpoint_status, early_p_mm=None if None in early_rain else sum(early_rain),
+                   window_p_mm=None if None in later_rain else sum(later_rain), next_start_offset=None if next_start is None else next_start-start,
                    dry_at_end=None if terminal is None else terminal <= threshold,
                    continuously_dry_at_end=continuous, followup_observed=duration,
                    sustained_observed=sustained_duration, sustained_release=sustained_release,
