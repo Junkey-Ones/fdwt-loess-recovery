@@ -340,7 +340,7 @@ tables:
     columns: [episode_id, grid_id, block_id, year, cluster_year, season_sin, season_cos, smp_min, land_cover, condition_a, risk_eligible, deep_smp_min, deep_smp_end, dry_at_end, continuously_dry_at_end, followup_observed, release_time, sustained_observed, sustained_release, next_start_offset, followup_status, storage_endpoint_status, early_p_mm, window_p_mm, early_extreme, storage_change_mm, prior_precip_mm]
     primary_key: [episode_id]
   q3_vertical_estimates:
-    columns: [estimand, followup, estimate, unit, n_eligible, n_used, n_block, n_eff, n_at_risk, n_dry, n_unknown, unknown_bound_low, unknown_bound_high, n_exposed, n_unexposed, n_year, space_ci_low, space_ci_high, cluster_ci_low, cluster_ci_high, bootstrap_success, ci_low, ci_high, interval_method]
+    columns: [estimand, followup, estimate, unit, n_eligible, n_used, n_block, n_eff, n_at_risk, n_dry, n_unknown, unknown_bound_low, unknown_bound_high, n_exposed, n_unexposed, n_year, space_ci_low, space_ci_high, cluster_ci_low, cluster_ci_high, cluster_covariance_status, cluster_min_eigenvalue, year_wild_ci_low, year_wild_ci_high, year_wild_status, year_wild_bootstrap_success, two_way_wild_ci_low, two_way_wild_ci_high, two_way_wild_status, two_way_wild_requested, two_way_wild_success, two_way_wild_min_eigenvalue, fwl_wild_ci_low, fwl_wild_ci_high, fwl_wild_status, fwl_wild_requested, fwl_wild_success, fwl_wild_min_eigenvalue, bootstrap_success, ci_low, ci_high, interval_method]
     primary_key: [estimand, followup]
   q3_vertical_sample_flow:
     columns: [estimand, step, selection, n_excluded, n_before, n_after, n_grid, n_block, n_year]
@@ -355,13 +355,22 @@ tables:
     columns: [stratum, level, exposure, arm, metric, estimate, n_used, n_grid, n_block, n_eff, n_exposed, n_unexposed, ci_low, ci_high]
     primary_key: [stratum, level, exposure, arm, metric]
   q3_product_pairs:
-    columns: [comparison, sample, product_combo, estimand, followup, estimate, n_used, n_exposed, n_unexposed, ci_low, ci_high, interval_method]
+    columns: [comparison, sample, product_combo, estimand, followup, estimate, n_used, n_exposed, n_unexposed, ci_low, ci_high, interval_method, two_way_wild_ci_low, two_way_wild_ci_high, two_way_wild_status, two_way_wild_requested, two_way_wild_success, two_way_wild_min_eigenvalue, cluster_covariance_status, cluster_min_eigenvalue, fwl_wild_ci_low, fwl_wild_ci_high, fwl_wild_status, fwl_wild_requested, fwl_wild_success, fwl_wild_min_eigenvalue]
     primary_key: [comparison, sample, product_combo, estimand, followup]
+  q3_anchor_sensitivity:
+    columns: [anchor, precip_product, n_matched, n_common, n_same_anchor, n_shifted_anchor, n_product_disagree, n_anchor_disagree, estimate, n_used, n_exposed, n_unexposed, ci_low, ci_high, interval_method]
+    primary_key: [anchor, precip_product]
+  q3_chirps_day_sensitivity:
+    columns: [day_offset, n_common, n_disagree, estimate, n_used, n_exposed, n_unexposed, ci_low, ci_high, interval_method]
+    primary_key: [day_offset]
+  q3_chirps_spatial_sensitivity:
+    columns: [spatial_method, n_common, n_disagree, estimate, n_used, n_exposed, n_unexposed, ci_low, ci_high, interval_method]
+    primary_key: [spatial_method]
   q3_cross_product:
-    columns: [product_combo, soil_product, precip_product, depth_top_cm, depth_bottom_cm, n_native_grid, n_matched_grid, n_matched_event, n_known_exposure, support_status, estimand, followup, estimate, unit, n_eligible, n_used, n_block, n_eff, n_at_risk, n_dry, n_unknown, unknown_bound_low, unknown_bound_high, n_exposed, n_unexposed, n_year, space_ci_low, space_ci_high, cluster_ci_low, cluster_ci_high, bootstrap_success, ci_low, ci_high, interval_method]
+    columns: [product_combo, soil_product, precip_product, depth_top_cm, depth_bottom_cm, n_native_grid, n_matched_grid, n_matched_event, n_known_exposure, support_status, estimand, followup, estimate, unit, n_eligible, n_used, n_block, n_eff, n_at_risk, n_dry, n_unknown, unknown_bound_low, unknown_bound_high, n_exposed, n_unexposed, n_year, space_ci_low, space_ci_high, cluster_ci_low, cluster_ci_high, cluster_covariance_status, cluster_min_eigenvalue, year_wild_ci_low, year_wild_ci_high, year_wild_status, year_wild_bootstrap_success, two_way_wild_ci_low, two_way_wild_ci_high, two_way_wild_status, two_way_wild_requested, two_way_wild_success, two_way_wild_min_eigenvalue, fwl_wild_ci_low, fwl_wild_ci_high, fwl_wild_status, fwl_wild_requested, fwl_wild_success, fwl_wild_min_eigenvalue, bootstrap_success, ci_low, ci_high, interval_method]
     primary_key: [product_combo, estimand, followup]
   q3_native_grid:
-    columns: [grid_version, product_combo, soil_product, precip_product, depth_top_cm, depth_bottom_cm, n_native_grid, estimand, followup, estimate, unit, n_eligible, n_used, n_block, n_eff, n_at_risk, n_dry, n_unknown, unknown_bound_low, unknown_bound_high, n_exposed, n_unexposed, n_year, space_ci_low, space_ci_high, cluster_ci_low, cluster_ci_high, bootstrap_success, ci_low, ci_high, interval_method]
+    columns: [grid_version, product_combo, soil_product, precip_product, depth_top_cm, depth_bottom_cm, n_native_grid, estimand, followup, estimate, unit, n_eligible, n_used, n_block, n_eff, n_at_risk, n_dry, n_unknown, unknown_bound_low, unknown_bound_high, n_exposed, n_unexposed, n_year, space_ci_low, space_ci_high, cluster_ci_low, cluster_ci_high, cluster_covariance_status, cluster_min_eigenvalue, year_wild_ci_low, year_wild_ci_high, year_wild_status, year_wild_bootstrap_success, two_way_wild_ci_low, two_way_wild_ci_high, two_way_wild_status, two_way_wild_requested, two_way_wild_success, two_way_wild_min_eigenvalue, fwl_wild_ci_low, fwl_wild_ci_high, fwl_wild_status, fwl_wild_requested, fwl_wild_success, fwl_wild_min_eigenvalue, bootstrap_success, ci_low, ci_high, interval_method]
     primary_key: [grid_version, product_combo, estimand, followup]
   event_master:
     columns:
@@ -953,6 +962,9 @@ tables:
   cross_product_match_summary:
     columns: [product_combo, n_main, n_alt, n_match, main_hit, alt_hit, jaccard]
     primary_key: [product_combo]
+  cross_product_match_sensitivity:
+    columns: [product_combo, tolerance, n_main, n_alt, n_match, n_retained, n_new, n_removed, main_hit, alt_hit, jaccard]
+    primary_key: [product_combo, tolerance]
 
   sensitivity_model_manifest:
     columns: [outcome_sd, weight_kish, sensitivity, analysis_id, run_id, estimand, question, model_family, model_code, outcome, exposure_version, definition_id, product, support_id, sample_start_year, sample_end_year, formula, link_function, n_event, n_before, n_exposure, cluster_size_median, cluster_size_p95, cluster_size_max, max_cluster_share, n_outcome, n_nonoutcome, n_block, n_superblock, n_resampling_block, n_year, resampling_unit, support_count_basis, n_eff, epv, conservative_epv, convergence_status, bootstrap_success, bootstrap_requested, bootstrap_failure_counts, land_cover_counts, land_cover_block_counts, bootstrap_category_support_ceiling, inference_warning, separation_flag, support_gate, inference_level, model_object_path, random_seed_id, code_hash]

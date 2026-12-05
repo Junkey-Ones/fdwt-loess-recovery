@@ -27,8 +27,7 @@
 Windows 项目根目录使用项目环境运行：
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q
 .\.venv\Scripts\python.exe -m workflow.run_module route1 --run-alias 2026-11-10_架构预检 --dry-run --progress plain
 ```
 
-新增科学模块时，执行对应 SOP 测试、合成序列和适用的实文件验收。区分通过、条件性跳过、失败和待实现。汇报时注明实际验证的层级。
+独立测试脚本已按用户要求移除，历史测试说明保留在 `tests/`；架构预检不等于科学计算或实文件验收。新增科学模块时，须另行落实对应 SOP 测试、合成序列和适用的实文件验收。区分通过、条件性跳过、失败和待实现。汇报时注明实际验证的层级。

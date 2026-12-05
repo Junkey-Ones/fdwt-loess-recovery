@@ -465,7 +465,7 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
         if params.get("q3_vertical"):
             from src.M7.scr_vertical_estimates import estimate_vertical, vertical_sample_flow
             cohort = read("event_vertical_cohort")
-            result["q3_vertical_estimates"] = estimate_vertical(cohort, params)
+            result["q3_vertical_estimates"] = estimate_vertical(cohort, params, two_way_wild=True)
             details["q3_model_status"] = [dict(estimand=r["estimand"], followup=r["followup"],
                 status="interval_released" if r["ci_low"] is not None and r["ci_high"] is not None else r["interval_method"],
                 interval_method=r["interval_method"], n_used=r["n_used"], n_block=r["n_block"], n_eff=r["n_eff"],
@@ -713,6 +713,12 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
             from src.M7.scr_vertical_estimates import estimate_vertical
             result["q3_product_pairs"] = []
             result["q3_native_grid"] = []
+            result["q3_anchor_sensitivity"] = []
+            result["q3_chirps_day_sensitivity"] = []
+            result["q3_chirps_spatial_sensitivity"] = []
+            details["anchor_sensitivity"] = "missing_inputs"
+            details["chirps_day_sensitivity"] = "missing_inputs"
+            details["chirps_spatial_sensitivity"] = "missing_inputs"
             reference_cohort = read("event_vertical_cohort")
             from src.M9.scr_paired_vertical import paired_estimates
             result["q3_cross_product"] = [dict(row, product_combo=plan["product_combo"])
@@ -720,6 +726,7 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
             details["vertical_missing_inputs"] = []
         result["cross_product_event_match"] = []
         result["cross_product_match_summary"] = []
+        result["cross_product_match_sensitivity"] = []
         emit(progress, "M9", "登记待评估规格")
         result["spec_manifest"] = [dict(estimand=estimand, specification=variant, status="pending")
                                    for estimand, definition in matrix["estimands"].items()
@@ -738,7 +745,7 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
             if not grid_ids:
                 return
             order = ["grid_version", "grid_id", "support_id", "t_abs"]
-            source = pq.read_table(supplements[name], columns=[*order, *columns],
+            source = pq.read_table(supplements[name] if name in supplements else tables[name], columns=[*order, *columns],
                                    filters=[("grid_id", "in", grid_ids)])
             source = source.sort_by([(field, "ascending") for field in order])
             for batch in source.to_batches(max_chunksize=8192):
@@ -755,8 +762,29 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
                     from src.M9.scr_replace_precipitation import replace_precipitation
                     rows = product_pentads(rain_table, main, ["year", "pentad", "p_mm"])
                     cohort = replace_precipitation(main, reference_cohort, rows, params)
+                    offsets = params["robustness"].get("chirps_day_offsets", [])
+                    offset_names = {offset: f"precip_pentad_chirps_day_{'minus' if offset < 0 else 'plus'}_{abs(offset)}"
+                                    for offset in offsets}
+                    if offsets and all(name in tables for name in offset_names.values()):
+                        from src.M9.scr_chirps_day_sensitivity import chirps_day_sensitivity
+                        cohorts = {0: cohort}
+                        for offset, source in offset_names.items():
+                            shifted = product_pentads(source, main, ["year", "pentad", "p_mm"])
+                            cohorts[offset] = replace_precipitation(main, reference_cohort, shifted, params)
+                        result["q3_chirps_day_sensitivity"].extend(chirps_day_sensitivity(cohorts, params))
+                        details["chirps_day_sensitivity"] = "computed"
+                    max_source = "precip_pentad_chirps_max_pixel"
+                    if max_source in tables:
+                        from src.M9.scr_chirps_day_sensitivity import chirps_day_sensitivity
+                        max_rows = product_pentads(max_source, main, ["year", "pentad", "p_mm"])
+                        maximum = replace_precipitation(main, reference_cohort, max_rows, params)
+                        for row in chirps_day_sensitivity({0: cohort, 1: maximum}, params):
+                            offset = row.pop("day_offset")
+                            result["q3_chirps_spatial_sensitivity"].append(
+                                dict(row, spatial_method="area_mean" if offset == 0 else "max_pixel"))
+                        details["chirps_spatial_sensitivity"] = "computed"
                     result["q3_cross_product"].extend(dict(row, product_combo=combo) for row in
-                        estimate_vertical(cohort, params) if row["estimand"] == "early_extreme_storage_difference")
+                        estimate_vertical(cohort, params, two_way_wild=True) if row["estimand"] == "early_extreme_storage_difference")
                     result["q3_product_pairs"].extend(paired_estimates(reference_cohort, cohort, plan["product_combo"], combo, params))
                     matched = [r for r in cohort if r["risk_eligible"] and r["rain_support_matched"]]
                     estimate = result["q3_cross_product"][-1]
@@ -801,7 +829,7 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
                     source_grids = set().union(*(native_by_grid.get(row["grid_id"], set()) for row in cohort))
                     result["q3_cross_product"].extend(dict(row, product_combo=combo,
                                                           n_native_grid=len(source_grids) if native_by_grid else None)
-                                                      for row in estimate_vertical(cohort, params))
+                                                      for row in estimate_vertical(cohort, params, two_way_wild=True))
                 else:
                     details["vertical_missing_inputs"].append(cohort_name)
             common_keys = {(row["grid_version"], row["support_id"]) for row in main}
@@ -812,6 +840,27 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
                     continue
                 raise ValueError(f"事件匹配需要相同网格与空间支撑：{combo}")
             matches = match_grid_events(main, alternatives, params["robustness"]["match_tolerance"])
+            if (vertical and combo == "gldas21__gldas21"
+                    and "precip_pentad_era5land__chirps20" in supplements):
+                from src.M9.scr_anchor_sensitivity import anchor_sensitivity
+                from src.M9.scr_replace_precipitation import replace_precipitation
+                alt_by_id = {row["episode_id"]: row for row in alternatives}
+                main_by_id = {row["episode_id"]: row for row in main}
+                anchor_events = {
+                    "era5land": [main_by_id[row["main_episode_id"]] for row in matches],
+                    "gldas21": [dict(main_by_id[row["main_episode_id"]],
+                                     t_min=alt_by_id[row["alt_episode_id"]]["t_min"]) for row in matches],
+                }
+                classifications = {}
+                for anchor, events in anchor_events.items():
+                    for product, source in (("era5land", "grid_pentad"),
+                                            ("chirps20", "precip_pentad_era5land__chirps20")):
+                        rows = product_pentads(source, events, ["year", "pentad", "p_mm"])
+                        classifications[anchor, product] = replace_precipitation(
+                            events, reference_cohort, rows, params)
+                result["q3_anchor_sensitivity"].extend(
+                    anchor_sensitivity(matches, reference_cohort, classifications, params))
+                details["anchor_sensitivity"] = "computed" if matches else "no_matched_events"
             if vertical and combo.split("__")[0] != plan["product_combo"].split("__")[0] and cohort is not None:
                 pairs = {r["main_episode_id"]:r["alt_episode_id"] for r in matches}
                 result["q3_product_pairs"].extend(paired_estimates(reference_cohort, cohort, plan["product_combo"],
@@ -822,6 +871,22 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
                 main_hit=n/a if a else None, alt_hit=n/b if b else None,
                 jaccard=n/(a+b-n) if a+b-n else None))
             result["cross_product_event_match"].extend(dict(row, product_combo=combo) for row in matches)
+            base_pairs = {(r["main_episode_id"], r["alt_episode_id"]) for r in matches}
+            for tolerance in params["robustness"].get("match_tolerance_sensitivity", []):
+                sensitivity = match_grid_events(main, alternatives, tolerance)
+                sensitivity_pairs = {(r["main_episode_id"], r["alt_episode_id"]) for r in sensitivity}
+                count = len(sensitivity)
+                result["cross_product_match_sensitivity"].append(dict(
+                    product_combo=combo, tolerance=tolerance, n_main=a, n_alt=b, n_match=count,
+                    n_retained=len(base_pairs & sensitivity_pairs), n_new=len(sensitivity_pairs - base_pairs),
+                    n_removed=len(base_pairs - sensitivity_pairs), main_hit=count/a if a else None,
+                    alt_hit=count/b if b else None, jaccard=count/(a+b-count) if a+b-count else None))
+                if vertical and combo.split("__")[0] != plan["product_combo"].split("__")[0] and cohort is not None:
+                    pair_map = {r["main_episode_id"]: r["alt_episode_id"] for r in sensitivity}
+                    result["q3_product_pairs"].extend(
+                        dict(row, sample=f"matched_events_tolerance_{tolerance}")
+                        for row in paired_estimates(reference_cohort, cohort, plan["product_combo"], combo,
+                                                    params, pair_map))
         status = "descriptive_only"
         details["missing"] = missing
         if vertical:
@@ -834,7 +899,7 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
                     "deep_smp", "sm_deep_mm", "p_mm", "p95_mm", "p95_usable"])
                 native_cohort = product_cohort(native_events, native_rows, extra(native_names[2]), params,
                                                 "gldas21__gldas21")
-                for row in estimate_vertical(native_cohort, params):
+                for row in estimate_vertical(native_cohort, params, two_way_wild=True):
                     result["q3_native_grid"].append(dict(row, grid_version=params["products"]["native_grid"],
                         product_combo="gldas21__gldas21", soil_product="gldas21", precip_product="gldas21",
                         depth_top_cm=params["deep"]["gldas_depth_cm"][0],
@@ -1234,6 +1299,14 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
                             for name, rows in result.items():
                                 atomic_write(stage / f"{name}.csv", csv_bytes(schema[name]["columns"], ({k:r.get(k) for k in schema[name]["columns"]} for r in rows)))
                         if module == "M9" and "q3_cross_product" in result:
+                            atomic_write(stage / "q3_chirps_spatial_sensitivity.csv", csv_bytes(
+                                schema["q3_chirps_spatial_sensitivity"]["columns"], result["q3_chirps_spatial_sensitivity"]))
+                            atomic_write(stage / "q3_chirps_day_sensitivity.csv", csv_bytes(
+                                schema["q3_chirps_day_sensitivity"]["columns"], result["q3_chirps_day_sensitivity"]))
+                            atomic_write(stage / "q3_anchor_sensitivity.csv", csv_bytes(
+                                schema["q3_anchor_sensitivity"]["columns"], result["q3_anchor_sensitivity"]))
+                            atomic_write(stage / "cross_product_match_sensitivity.csv", csv_bytes(
+                                schema["cross_product_match_sensitivity"]["columns"], result["cross_product_match_sensitivity"]))
                             atomic_write(stage / "q3_product_pairs.csv", csv_bytes(schema["q3_product_pairs"]["columns"], result["q3_product_pairs"]))
                             atomic_write(stage / "q3_cross_product.csv",
                                          csv_bytes(schema["q3_cross_product"]["columns"], result["q3_cross_product"]))
@@ -1283,6 +1356,14 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
                     publish_registered_report(root, stage_dir, output / "tables", f"{name}.csv", receipt, digest)
             state = receipt["status"]
             if module == "M9":
+                if "q3_chirps_spatial_sensitivity.csv" in {Path(item["path"]).name for item in receipt["output_files"]}:
+                    publish_registered_report(root, stage_dir, output / "tables", "q3_chirps_spatial_sensitivity.csv", receipt, digest)
+                if "q3_chirps_day_sensitivity.csv" in {Path(item["path"]).name for item in receipt["output_files"]}:
+                    publish_registered_report(root, stage_dir, output / "tables", "q3_chirps_day_sensitivity.csv", receipt, digest)
+                if "q3_anchor_sensitivity.csv" in {Path(item["path"]).name for item in receipt["output_files"]}:
+                    publish_registered_report(root, stage_dir, output / "tables", "q3_anchor_sensitivity.csv", receipt, digest)
+                if "cross_product_match_sensitivity.csv" in {Path(item["path"]).name for item in receipt["output_files"]}:
+                    publish_registered_report(root, stage_dir, output / "tables", "cross_product_match_sensitivity.csv", receipt, digest)
                 publish_registered_report(root, stage_dir, output / "tables", "q3_product_pairs.csv", receipt, digest)
                 publish_registered_report(root, stage_dir, output / "tables", "q3_cross_product.csv", receipt, digest)
                 publish_registered_report(root, stage_dir, output / "tables", "q3_native_grid.csv", receipt, digest)

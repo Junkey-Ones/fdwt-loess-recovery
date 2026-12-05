@@ -130,21 +130,10 @@ def dependence(rows, design, outcome, beta, family, blocks, weights=None):
     if weights is not None:
         score, information = score*weights, information*weights
     bread = design.T @ (design*information[:, None])
-    if np.linalg.matrix_rank(bread) < len(beta):
-        return None
-    inverse = np.linalg.inv(bread)
-    years = [row["year"] for row in rows]
-    meats = []
     scores = design*score[:, None]
-    for labels in (blocks, years, zip(blocks, years)):
-        groups = defaultdict(lambda: np.zeros(len(beta)))
-        for label, value in zip(labels, scores):
-            groups[label] += value
-        if len(groups) < 2:
-            return None
-        clustered = np.stack(list(groups.values()))
-        meats.append((clustered.T @ clustered)*len(groups)/(len(groups)-1))
-    return inverse @ (meats[0]+meats[1]-meats[2]) @ inverse
+    from src.M7.scr_cluster_scores import multiway_covariance
+    covariance, _ = multiway_covariance(bread, scores, blocks, [row["year"] for row in rows])
+    return covariance
 
 
 def margins(names, x, beta, family, time, deep_levels, weights=None, exposure_levels=(0.0, 1.0)):
@@ -537,6 +526,8 @@ def fit_one_model(spec, histories, core, blocks, superblocks, params, identity,
             [r["year"] for r in model_rows],params,weights=observation_weights))
     covariance = dependence(model_rows, design, y, beta, family, [labels[i] for i in event_index],
                             weights=observation_weights)
+    if covariance is None:
+        status["inference_warning"] = "双向聚类协方差不可用或非正半定；仅保留点估计及单方法诊断"
     alpha = params["multiple_testing"]["family_alpha"]
     quantiles = params["route1"]["deep_marginal_quantiles"]
     deep = np.quantile(x[:, names.index("deep_SM_pre4_percentile")], quantiles) if analysis.endswith("_I") else []

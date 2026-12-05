@@ -354,6 +354,47 @@ infer:
       crossed: {space_sd: 0.35, year_sd: 0.35}
       space_only: {space_sd: 0.35, year_sd: 0.0}
   year_score_bootstrap: {repetitions: 500, weights: rademacher, min_clusters: 10}
+  q3_two_way_wild_diagnostic: {enabled: true, repetitions: 499, fwl_enabled: true}
+  q3_two_way_wild_pilot:
+    n_space: 79
+    n_year: 21
+    observations_per_cell: 2
+    simulation_repetitions: 100
+    bootstrap_repetitions: 199
+    space_sd: 0.5
+    year_sd: 0.5
+    error_sd: 1.0
+    true_effect: 0.0
+    alpha: 0.05
+    min_success_fraction: 0.8
+  q3_two_way_wild_scenarios:
+    simulation_repetitions: 500
+    bootstrap_repetitions: 199
+    scenarios:
+      balanced_null: {unequal_counts: false, exposure_space_sd: 0.0, exposure_year_sd: 0.0, space_slope_sd: 0.0, year_slope_sd: 0.0}
+      unbalanced_null: {unequal_counts: true, exposure_space_sd: 1.0, exposure_year_sd: 1.0, space_slope_sd: 0.5, year_slope_sd: 0.5}
+      space_only_null: {unequal_counts: true, exposure_space_sd: 1.0, exposure_year_sd: 0.0, space_slope_sd: 0.5, year_slope_sd: 0.0}
+      year_only_null: {unequal_counts: true, exposure_space_sd: 0.0, exposure_year_sd: 1.0, space_slope_sd: 0.0, year_slope_sd: 0.5}
+  q3_two_way_wild_fixed_design:
+    term: 1
+    simulation_repetitions: 50
+    bootstrap_repetitions: 99
+    space_sd: 0.5
+    year_sd: 0.5
+    space_slope_sd: 0.5
+    year_slope_sd: 0.5
+    error_sd: 1.0
+    true_effect: 0.0
+    alpha: 0.05
+    min_success_fraction: 0.8
+  q3_two_way_wild_matched_refinement:
+    simulation_repetitions: 500
+    bootstrap_repetitions: 199
+  q3_two_way_wild_fwl_pilot:
+    use_fwl: true
+    n_model_covariates: 6
+    simulation_repetitions: 500
+    bootstrap_repetitions: 499
   epv_min: 10
   min_n: 30
   min_event_per_arm: 10
@@ -475,6 +516,9 @@ downstream:
   supplement_manifest: metadata/local/downstream_inputs.json
 robustness:
   match_tolerance: 1
+  match_tolerance_sensitivity: [2]
+  chirps_day_offsets: [-1, 1]
+  chirps_max_pixel_min_target_fraction: 0.05
 review:
   minimum_events: 30
 q3_vertical:

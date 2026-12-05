@@ -136,7 +136,7 @@ def aggregate_precip_area(values, weights, target_area, min_valid_fraction, *, r
                      where=(covered > 0) & (coverage >= min_valid_fraction)), coverage
 
 
-def chirps_pentad_batches(path, grid, params, *, study_geometry=None):
+def chirps_pentad_batches(path, grid, params, *, study_geometry=None, day_offset=0, spatial_method="mean"):
     """读取已验收 CHIRPS 日 NetCDF，逐候返回与主网格同序的降水和覆盖率。
 
     调用方须提供 M1 接受的源文件、实际冻结研究区和 M2 格点；本函数
@@ -172,16 +172,40 @@ def chirps_pentad_batches(path, grid, params, *, study_geometry=None):
         for period in calendar:
             count = period["n_days"]
             first = period["start_date"]
-            expected = [first + timedelta(days=i) for i in range(count)]
+            expected = [first + timedelta(days=i + day_offset) for i in range(count)]
             indices = [lookup.get((day.year, day.month, day.day)) for day in expected]
+            if day_offset and any(i is None for i in indices):
+                yield period, np.full(len(grid), np.nan), np.zeros((count, len(grid)))
+                continue
             if any(i is None for i in indices) or indices != list(range(indices[0], indices[0] + count)):
                 raise ValueError(f"CHIRPS 日期缺失或顺序异常：{first}")
             native = np.ma.filled(field[indices[0]:indices[0] + count], np.nan).reshape(count, -1)
             daily, coverage = aggregate_precip_area(native, weights, target, params["spatial"]["valid_area_min"])
-            yield period, precip_pentad(daily, requires_complete_days=time["flux_requires_complete_days"]), coverage
+            if spatial_method == "mean":
+                total = precip_pentad(daily, requires_complete_days=time["flux_requires_complete_days"])
+            elif spatial_method == "max_pixel":
+                # 先对每个原生像元求完整候总量，再选取交叠面积达到门槛的最大值。
+                totals = precip_pentad(native, requires_complete_days=True)
+                complete = np.isfinite(totals)
+                complete_coverage = np.asarray(weights @ complete.astype(float)).ravel() / target
+                threshold = params["robustness"]["chirps_max_pixel_min_target_fraction"]
+                if not 0 < threshold <= 1:
+                    raise ValueError("最大像元的目标面积占比门槛必须在 0 与 1 之间。")
+                total = np.full(len(grid), np.nan)
+                for index in range(len(grid)):
+                    start, end = weights.indptr[index:index + 2]
+                    eligible = weights.indices[start:end][weights.data[start:end] / target[index] >= threshold]
+                    if (eligible.size and complete[eligible].all()
+                            and complete_coverage[index] >= params["spatial"]["valid_area_min"]):
+                        total[index] = np.max(totals[eligible])
+                coverage = np.minimum(coverage, complete_coverage[None, :])
+            else:
+                raise ValueError(f"未知 CHIRPS 空间汇总方法：{spatial_method}")
+            yield period, total, coverage
 
 
-def write_chirps_table(source, destination, grid, params, *, study_geometry=None):
+def write_chirps_table(source, destination, grid, params, *, study_geometry=None, day_offset=0,
+                       spatial_method="mean"):
     """向调用方提供的暂存目录写出 M9 降水表；不得覆盖已有文件。
 
     来源验收、输入哈希、运行身份、暂存目录发布和模块回执由编排入口负责。
@@ -200,7 +224,8 @@ def write_chirps_table(source, destination, grid, params, *, study_geometry=None
                         ("year", pa.int64()), ("pentad", pa.int64()), ("p_mm", pa.float64()),
                         ("valid_native_area_frac", pa.float64())])
     with pq.ParquetWriter(path, schema) as writer:
-        for period, precip, coverage in chirps_pentad_batches(source, grid, params, study_geometry=study_geometry):
+        for period, precip, coverage in chirps_pentad_batches(source, grid, params, study_geometry=study_geometry,
+                                                              day_offset=day_offset, spatial_method=spatial_method):
             count = len(grid)
             table = pa.table({"grid_version": [row["grid_version"] for row in grid],
                               "grid_id": [row["grid_id"] for row in grid],

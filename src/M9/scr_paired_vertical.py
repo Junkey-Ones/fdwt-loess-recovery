@@ -24,8 +24,13 @@ def paired_estimates(reference, alternatives, main_combo, combo, params, pairs=N
                     if all(r.get(field) is not None and isfinite(r[field]) for r in (left,right))]
         for side,product in enumerate((main_combo,combo)):
             sample = [dict(pair[side],storage_change_mm=pair[side][field]) for pair in complete]
-            fit = estimate_storage_difference(sample,params)
+            fit = estimate_storage_difference(sample,params, two_way_wild=field == "storage_change_mm")
             yield dict(comparison=combo,sample="fixed_events" if pairs is None else "matched_events",
                        product_combo=product, estimand="adjusted_"+field,
                        **{k:fit[k] for k in ("followup","estimate","n_used",
-                          "n_exposed","n_unexposed","ci_low","ci_high","interval_method")})
+                          "n_exposed","n_unexposed","ci_low","ci_high","interval_method")},
+                       **{k:fit.get(k) for k in ("two_way_wild_ci_low", "two_way_wild_ci_high",
+                          "two_way_wild_status", "two_way_wild_requested", "two_way_wild_success",
+                          "two_way_wild_min_eigenvalue", "cluster_covariance_status", "cluster_min_eigenvalue",
+                          "fwl_wild_ci_low", "fwl_wild_ci_high", "fwl_wild_status",
+                          "fwl_wild_requested", "fwl_wild_success", "fwl_wild_min_eigenvalue")})

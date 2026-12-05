@@ -25,7 +25,7 @@ def vertical_sample_flow(cohort, params):
                                               ("season_sin", "season_cos", "smp_min", "deep_smp_min", "prior_precip_mm", "year")))])]
 
 
-def estimate_vertical(cohort, params, *, storage_only=False):
+def estimate_vertical(cohort, params, *, storage_only=False, two_way_wild=False):
     """以事件为分析单位，按固定空间块重抽样，缺测随访在最后有效候删失。"""
     settings = params["q3_vertical"]
     horizon = settings["followup"]
@@ -144,18 +144,61 @@ def estimate_vertical(cohort, params, *, storage_only=False):
                       n_unexposed=sum(not r["early_extreme"] for r in complete))
     row = output[-1]
     row.update(space_ci_low=row["ci_low"], space_ci_high=row["ci_high"],
-               ci_low=None, ci_high=None, interval_method="point_only" if row["estimate"] is not None else "not_estimable")
+               ci_low=None, ci_high=None, interval_method="point_only" if row["estimate"] is not None else "not_estimable",
+               year_wild_status="insufficient_support", two_way_wild_status="not_requested",
+               fwl_wild_status="not_requested",
+               cluster_covariance_status="insufficient_support")
+    wild_settings = params["infer"].get("q3_two_way_wild_diagnostic", {})
+    if two_way_wild and wild_settings.get("enabled", False):
+        row["two_way_wild_status"] = "insufficient_support"
+        if wild_settings.get("fwl_enabled", False):
+            row["fwl_wild_status"] = "insufficient_support"
     year_count = len({r["cluster_year"] for r in complete})
     row["n_year"] = year_count
     if (row["space_ci_low"] is not None and min(row["n_exposed"], row["n_unexposed"]) >= params["infer"]["min_event_per_arm"]
             and year_count >= params["infer"]["year_score_bootstrap"]["min_clusters"]):
         from scipy.stats import t
-        from src.M7.scr_fit_route1_models import dependence
+        from src.M7.scr_cluster_scores import multiway_covariance
         x = np.stack([design_row(r) for r in complete])
         y = np.array([r["storage_change_mm"] for r in complete])
         beta = np.linalg.lstsq(x, y, rcond=None)[0]
-        covariance = dependence([{"year": r["cluster_year"]} for r in complete], x, y, beta,
-                                "mean", [r["block_id"] for r in complete])
+        from src.M7.scr_year_sensitivity import coefficient_year_sensitivity
+        names = ["intercept", *adjustment, *(f"year_{year}" for year in years)]
+        diagnostic = coefficient_year_sensitivity(
+            "q3_early_extreme_storage_difference", names, x, y, beta, "mean",
+            [r["cluster_year"] for r in complete], params)[1]
+        row.update(year_wild_ci_low=diagnostic.get("ci_low"), year_wild_ci_high=diagnostic.get("ci_high"),
+                   year_wild_status=diagnostic["status"],
+                   year_wild_bootstrap_success=diagnostic.get("bootstrap_success"))
+        if two_way_wild and wild_settings.get("enabled", False):
+            from src.M7.scr_two_way_wild import year_wild_two_way
+            wild = year_wild_two_way(x, y, [r["block_id"] for r in complete],
+                [r["cluster_year"] for r in complete], term=1,
+                repetitions=wild_settings["repetitions"], seed=params["random"]["seed"],
+                alpha=params["multiple_testing"]["family_alpha"],
+                min_success_fraction=params["block"]["bootstrap_min_success_fraction"])
+            row.update(two_way_wild_ci_low=wild.get("ci_low"), two_way_wild_ci_high=wild.get("ci_high"),
+                       two_way_wild_status="exploratory_" + wild["status"],
+                       two_way_wild_requested=wild["requested"], two_way_wild_success=wild["success"],
+                       two_way_wild_min_eigenvalue=wild.get("minimum_eigenvalue"))
+            if wild_settings.get("fwl_enabled", False):
+                from src.M7.scr_two_way_wild import year_wild_two_way_fwl
+                fwl = year_wild_two_way_fwl(x[:, 1:1 + len(adjustment)], y,
+                    [r["block_id"] for r in complete], [r["cluster_year"] for r in complete],
+                    [r["year"] for r in complete], term=0, repetitions=wild_settings["repetitions"],
+                    seed=params["random"]["seed"], alpha=params["multiple_testing"]["family_alpha"],
+                    min_success_fraction=params["block"]["bootstrap_min_success_fraction"])
+                if fwl.get("estimate") is not None and not np.isclose(fwl["estimate"], beta[1], rtol=1e-8, atol=1e-8):
+                    raise ValueError("年份固定效应投影前后降水系数不一致。")
+                row.update(fwl_wild_ci_low=fwl.get("ci_low"), fwl_wild_ci_high=fwl.get("ci_high"),
+                           fwl_wild_status="exploratory_" + fwl["status"],
+                           fwl_wild_requested=fwl["requested"], fwl_wild_success=fwl["success"],
+                           fwl_wild_min_eigenvalue=fwl.get("minimum_eigenvalue"))
+        covariance, covariance_audit = multiway_covariance(
+            x.T @ x, x * (y - x @ beta)[:, None],
+            [r["block_id"] for r in complete], [r["cluster_year"] for r in complete])
+        row.update(cluster_covariance_status=covariance_audit["status"],
+                   cluster_min_eigenvalue=covariance_audit.get("minimum_eigenvalue"))
         if covariance is not None and np.isfinite(covariance[1, 1]) and covariance[1, 1] > 0:
             half = t.ppf(1-params["multiple_testing"]["family_alpha"]/2,
                          min(year_count, row["n_block"])-1) * np.sqrt(covariance[1, 1])
@@ -165,6 +208,6 @@ def estimate_vertical(cohort, params, *, storage_only=False):
     return output
 
 
-def estimate_storage_difference(cohort, params):
+def estimate_storage_difference(cohort, params, *, two_way_wild=False):
     """使用主模型调整集和空间×年份区间估计固定窗水量差。"""
-    return estimate_vertical(cohort, params, storage_only=True)[0]
+    return estimate_vertical(cohort, params, storage_only=True, two_way_wild=two_way_wild)[0]

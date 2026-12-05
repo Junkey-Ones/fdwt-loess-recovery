@@ -466,6 +466,17 @@ def run_era5land(root, plan, config_path, params, load_config, progress):
                             write_chirps_table(root / chirps_config["source_path"],
                                                stage / "precip_pentad_era5land__chirps20.parquet", grid, params,
                                                study_geometry=record.get("study_area_audit", {}).get("geometry"))
+                            for offset in params["robustness"].get("chirps_day_offsets", []):
+                                name = "minus" if offset < 0 else "plus"
+                                write_chirps_table(root / chirps_config["source_path"],
+                                    stage / f"precip_pentad_chirps_day_{name}_{abs(offset)}.parquet", grid, params,
+                                    study_geometry=record.get("study_area_audit", {}).get("geometry"),
+                                    day_offset=offset)
+                            if params["robustness"].get("chirps_max_pixel_min_target_fraction") is not None:
+                                write_chirps_table(root / chirps_config["source_path"],
+                                    stage / "precip_pentad_chirps_max_pixel.parquet", grid, params,
+                                    study_geometry=record.get("study_area_audit", {}).get("geometry"),
+                                    spatial_method="max_pixel")
                         gldas_m2 = None
                         if (m1.get("gldas_audit") or {}).get("status") == "native_checks_passed":
                             from src.M2.scr_prepare_gldas import prepare_gldas
@@ -499,6 +510,11 @@ def run_era5land(root, plan, config_path, params, load_config, progress):
                         "grid_day_era5land.parquet", "grid_pentad_base_era5land.parquet", "study_area_sample_flow.parquet"}
             if m1.get("chirps_audit"):
                 expected.add("precip_pentad_era5land__chirps20.parquet")
+                for offset in params["robustness"].get("chirps_day_offsets", []):
+                    name = "minus" if offset < 0 else "plus"
+                    expected.add(f"precip_pentad_chirps_day_{name}_{abs(offset)}.parquet")
+                if params["robustness"].get("chirps_max_pixel_min_target_fraction") is not None:
+                    expected.add("precip_pentad_chirps_max_pixel.parquet")
             if (m1.get("gldas_audit") or {}).get("status") == "native_checks_passed":
                 expected.update({"grid_manifest_gldas_native_025.parquet",
                     "grid_pentad_base_gldas21__gldas21.parquet", "grid_pentad_base_gldas_native_025.parquet",
