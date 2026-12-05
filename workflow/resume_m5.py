@@ -2,6 +2,7 @@
 import json
 
 from .run_era5land import frozen_context
+from .code_identity_compat import significant_changes
 
 
 def load_m5_revision(root, plan, config_path, params, load_config, digest):
@@ -19,8 +20,7 @@ def load_m5_revision(root, plan, config_path, params, load_config, digest):
     current_files = {p.relative_to(root).as_posix(): digest(p)
                      for directory in ("src", "workflow")
                      for p in (root / directory).rglob("*.py")}
-    changes = {key for key in current_files.keys() | old_files.keys()
-               if current_files.get(key) != old_files.get(key)}
+    changes = significant_changes(old_files, current_files)
     if "src/M5/scr_derive_outcomes.py" not in changes:
         return None
     allowed = {"src/M5/scr_derive_outcomes.py", "src/M7/scr_route1_summary.py",
@@ -93,7 +93,7 @@ def load_after_m5(root, plan, config_path, params, load_config, digest, frozen, 
     known = {**frozen["code_files"], **prior["code_files"]}
     current = {p.relative_to(root).as_posix(): digest(p)
                for directory_name in ("src", "workflow") for p in (root / directory_name).rglob("*.py")}
-    changed = {key for key in current.keys() | known.keys() if current.get(key) != known.get(key)}
+    changed = significant_changes(known, current)
     if changed - current.keys() or any(
         not key.startswith(("src/M6/", "src/M7/"))
         and key not in {"workflow/run_downstream.py", "workflow/resume_m5.py", "src/M10/scr_audit_handoffs.py",

@@ -67,13 +67,17 @@ def alias_lock(root, alias):
     return index_lock(root / "logs" / ".run_locks" / f"{key}.lock", blocking=False)
 
 
+from .code_identity_compat import PRESENTATION_CODE
+
+
 def code_identity(root):
-    """生成与M0冻结一致的完整代码身份。"""
-    paths=sorted(path for directory in ("src","workflow") for path in (root/directory).rglob("*.py"))
+    """按科学及调度代码生成身份；界面代码与提交号仅供审计。"""
+    paths=sorted(path for directory in ("src","workflow") for path in (root/directory).rglob("*.py")
+                 if path.relative_to(root).as_posix() not in PRESENTATION_CODE)
     snapshot={path.relative_to(root).as_posix():path.read_bytes().decode("utf-8") for path in paths}
     files={path:sha256(source.encode("utf-8")).hexdigest() for path,source in snapshot.items()}
     commit=subprocess.check_output(["git","rev-parse","HEAD"],cwd=root,text=True).strip()
-    return snapshot,files,commit,sha256(json_bytes({"files":files,"git_commit":commit})).hexdigest()
+    return snapshot,files,commit,sha256(json_bytes({"files":files})).hexdigest()
 
 
 def register_freeze(root, plan, params, report, inputs, build_run_id, modules):
@@ -132,7 +136,7 @@ def register_freeze(root, plan, params, report, inputs, build_run_id, modules):
                   (area_dir / "run.json", json_bytes(identity))]
     record = {**identity, "lai_selection": plan["lai_selection"], "registration": report["registration"], "regional_release": False,
               "input_sha256": input_hashes, "input_snapshot": snapshot,
-              "code_files": code_files, "code_snapshot": code_snapshot, "study_area_audit": area,
+              "code_files": code_files, "code_snapshot": code_snapshot, "code_identity_version": 2, "study_area_audit": area,
               "method_lock_audit":report.get("method_lock_audit"),
               "study_area_file":relative(area_files[0][0])}
     protocol_path = output / "protocol_freeze.json"

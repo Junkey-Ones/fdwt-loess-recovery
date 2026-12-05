@@ -2,7 +2,7 @@
 
 功能：只读解析登记边界，修复几何并保留坐标冲突与来源状态。
 作者：Codex。版本：2026-11-27。
-输入：统一配置、原始 RAR 或 GeoJSON；输出：内存几何和验收报告。
+输入：统一配置、原始 RAR、逐成员登记的解压边界或 GeoJSON；输出：内存几何和验收报告。
 日志和持久化：由统一入口原子写入 M0 日志；原始文件不修改。
 运行：python -m workflow.run_module M0；退出码由入口定义。
 """
@@ -65,13 +65,33 @@ def audit_study_area(root, params, selection):
     path = (Path(root) / option["source_path"]).resolve()
     if not path.is_relative_to(Path(root).resolve()):
         raise ValueError("研究区来源路径越出项目。")
-    raw = path.read_bytes()
-    if option.get("source_sha256") and sha256(raw).hexdigest() != option["source_sha256"]:
-        raise ValueError("研究区原始文件与来源登记的SHA-256不一致。")
-    evidence = {option["source_path"]: sha256(raw).hexdigest()}
-    if option["source_kind"] == "rar_shapefile":
-        def member(name):
-            return subprocess.check_output(["tar", "-xOf", str(path), name], stderr=subprocess.PIPE)
+    if option["source_kind"] == "directory_shapefile":
+        registered = option.get("member_sha256", {})
+        required = {option["shape_member"], option["prj_member"], option["xml_member"]}
+        if set(registered) != required:
+            raise ValueError("解压边界必须逐一登记 SHP、PRJ 和 XML 哈希。")
+        content, evidence = {}, {}
+        for name, expected in registered.items():
+            member_path = (path / name).resolve()
+            if member_path.parent != path or not member_path.is_file():
+                raise ValueError("边界成员路径无效或缺失。")
+            raw = member_path.read_bytes()
+            if sha256(raw).hexdigest() != expected:
+                raise ValueError(f"边界成员与登记哈希不符：{name}")
+            content[name] = raw
+            evidence[member_path.relative_to(Path(root).resolve()).as_posix()] = expected
+        if registered[option["shape_member"]] != option.get("source_sha256"):
+            raise ValueError("边界 SHP 哈希与主登记不一致。")
+        member = content.__getitem__
+    else:
+        raw = path.read_bytes()
+        if option.get("source_sha256") and sha256(raw).hexdigest() != option["source_sha256"]:
+            raise ValueError("研究区原始文件与来源登记的SHA-256不一致。")
+        evidence = {option["source_path"]: sha256(raw).hexdigest()}
+    if option["source_kind"] in {"rar_shapefile", "directory_shapefile"}:
+        if option["source_kind"] == "rar_shapefile":
+            def member(name):
+                return subprocess.check_output(["tar", "-xOf", str(path), name], stderr=subprocess.PIPE)
         geometry, before, reasons, count = read_polygon_shp(member(option["shape_member"]))
         prj = member(option["prj_member"]).decode("utf-8-sig")
         xml = member(option["xml_member"]).decode("utf-8-sig")

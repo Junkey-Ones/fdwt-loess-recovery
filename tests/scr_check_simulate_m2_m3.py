@@ -37,6 +37,7 @@ def test_daily_inputs_flow_through_production_aggregation_and_climatology():
 
 def test_daily_chain_detects_drought_from_computed_percentiles():
     params=load_config(DEFAULT_CONFIG)
+    params.pop("q3_vertical", None)  # 检查转向前 LAI 暴露模拟链。
     rows=[];windows={}
     for year in range(2003,2024):
         start=date(year,1,1); end=date(year+1,1,1)
@@ -90,6 +91,7 @@ def test_hourly_conversion_uses_next_midnight_and_configured_layers():
 
 def test_hourly_inputs_reach_q3_with_empty_event_sample():
     params=load_config(DEFAULT_CONFIG)
+    params.pop("q3_vertical", None)
     params["clim"]["base_window"]=[2005,2005]
     params["clim"]["min_n"]=1
     n=365*24

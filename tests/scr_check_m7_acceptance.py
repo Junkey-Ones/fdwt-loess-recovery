@@ -58,6 +58,8 @@ def test_nonforest_keeps_q3_d_eligibility(monkeypatch):
     """非森林对照按地类筛事件，D模型可保留缺LAI的草地事件。"""
     from src.M7 import scr_model_sensitivity as sensitivity
     params = load_config(DEFAULT_CONFIG)
+    params.pop("q3_vertical", None)
+    params["route1"]["model_sensitivities"].append("nonforest")
     events = [dict(episode_id=k) for k in ("f","g","c")]
     exposures = [dict(episode_id=k,land_cover=c,exposure_complete_L=False)
                  for k,c in zip(("f","g","c"),("forest","grassland","cropland"))]

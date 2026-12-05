@@ -11,6 +11,7 @@ from workflow.run_module import DEFAULT_CONFIG, load_config
 
 def test_hourly_null_generator_is_reproducible_and_connects_to_chain():
     params=load_config(DEFAULT_CONFIG)
+    params.pop("q3_vertical", None)  # 小时模拟评估历史 LAI Q3 模型。
     params["lai"]["calibration"]["block_count"]=1
     params["time"]["year_end"]=2004
     params["clim"]["base_window"]=[2003,2004]
@@ -28,6 +29,7 @@ def test_hourly_null_generator_is_reproducible_and_connects_to_chain():
 
 def test_hourly_null_calibration_retains_models_and_quality_denominator():
     params=load_config(DEFAULT_CONFIG)
+    params.pop("q3_vertical", None)
     params["lai"]["calibration"]["simulation_version"]="hourly_null_v7"
     params["lai"]["calibration"]["block_count"]=2
     params["lai"]["calibration"]["hourly_null_v7"]["m1_file_roundtrip"]=True
@@ -128,6 +130,7 @@ def test_mapping_compares_true_and_observed_lai_using_same_years():
 def test_nonzero_duration_generator_keeps_q3_truth_unknown(monkeypatch):
     from src.M7.scr_denoise_calibration import summarize
     params=load_config(DEFAULT_CONFIG)
+    params.pop("q3_vertical", None)
     params["lai"]["calibration"].update(simulation_version="hourly_null_v7",block_count=1)
     params["time"]["year_end"]=2003
     params["clim"]["base_window"]=[2003,2003]

@@ -12,6 +12,7 @@ from src.M5.scr_derive_outcomes import sen_slope
 
 def settings():
     params=load_config(DEFAULT_CONFIG);params["covariates"]["core"]=[]
+    params.pop("q3_vertical", None)  # 本组测试针对历史 LAI 原生模拟。
     params["lai"]["calibration"].update(block_count=4,event_years=[2008,2010],events_per_cluster=2,
         synthetic_pixel_area_weights=[1.,2.,1.],synthetic_pixel_baseline_sd=1.,
         synthetic_active_start_pentad=5,synthetic_active_end_range=[60,73],
@@ -95,6 +96,7 @@ def test_clean_observations_match_annual_truth_and_production_covariates():
 def test_registered_simulation_design_fits_with_production_covariates():
     from src.M7.scr_denoise_calibration import fit_replicate
     params=load_config(DEFAULT_CONFIG)
+    params.pop("q3_vertical", None)
     params["block"]["bootstrap_n"]=2
     rows=fit_replicate("null_clean",0,params,{})
     assert len(rows)==4

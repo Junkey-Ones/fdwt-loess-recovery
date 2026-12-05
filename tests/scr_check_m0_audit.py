@@ -44,8 +44,7 @@ def test_preregistered_parameters():
     assert tests["families"] == {
         "q1": ["annual_rt_trend", "annual_delta_smp_trend", "annual_rr_trend"],
         "q2": ["fr_pre_sync_rr_contrast", "fr_pre_sync_delta_smp_contrast"],
-        "q3": ["lai_trend_recovery_risk", "lai_trend_fr",
-               "lai_trend_deep_recovery_risk", "lai_trend_deep_fr"],
+        "q3": ["early_extreme_storage_difference"],
     }
 
 
@@ -187,6 +186,7 @@ def test_rectangle_method_lock_binds_primary_receipts_at_m0(isolated_repo,monkey
              ignore=lambda _, names: {'__pycache__'}.intersection(names))
     monkeypatch.setattr(freeze_m0.subprocess,"check_output",lambda *args,**kwargs:"a"*40)
     config=root/'config/params.yaml';params=runner.load_config(config)
+    params.pop("q3_vertical", None)  # 历史 LAI 方法锁须在对应的旧估计对象下验证。
     params["lai"]["denoise"]["method"]="whittaker"
     params["lai"]["denoise_validation"]["enabled"]=True
     source_params=deepcopy(params)
@@ -252,6 +252,7 @@ def test_rectangle_candidate_cannot_freeze_without_primary_lock(isolated_repo,mo
     root=isolated_repo
     monkeypatch.setattr(freeze_m0.subprocess,"check_output",lambda *args,**kwargs:"a"*40)
     config=root/'config/params.yaml';params=runner.load_config(config)
+    params.pop("q3_vertical", None)
     params["lai"]["denoise"]["method"]="whittaker"
     params["lai"]["denoise_validation"]["enabled"]=True
     params["lai"]["method_lock"]=None

@@ -125,6 +125,8 @@ def test_covariate_sensitivities_change_only_registered_terms():
 def test_secondary_continuous_keeps_post_and_unknown_without_binary_arms():
     """次级连续模型不沿用H1对照筛选，预测必须是原量纲而非概率。"""
     p=load_config(DEFAULT_CONFIG);p["covariates"]["core"]=[];p["block"]["bootstrap_n"]=3
+    p.pop("q3_vertical", None)
+    p["route1"]["model_sensitivities"].append("q3_continuous")
     rows=model_sample();rng=np.random.default_rng(505)
     for i,r in enumerate(rows):
         r.update(route1_A_eligible=True,F_R_subtype="post",F_R=None if i%5==0 else True,

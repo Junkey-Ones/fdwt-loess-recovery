@@ -81,17 +81,21 @@ def frozen_context(root, plan, config_path, params, digest, *, historical=False)
         actual = sha256(record["input_snapshot"][path].encode("utf-8")).hexdigest() if historical else digest(root / path)
         if actual != expected:
             raise ValueError(f"冻结输入已变化，请使用新别名：{path}")
-    if historical:
-        files = {path: sha256(source.encode("utf-8")).hexdigest()
-                 for path, source in record["code_snapshot"].items()}
-        commit = record["git_commit"]
-    else:
-        files = {path.relative_to(root).as_posix(): digest(path) for directory in ("src", "workflow")
-                 for path in (root / directory).rglob("*.py")}
-        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
-    if (files != record["code_files"] or commit != record["git_commit"]
-            or sha256(json_bytes({"files": files, "git_commit": commit})).hexdigest() != record["code_hash"]):
+    from .code_identity_compat import significant_changes
+    saved_files = {path: sha256(source.encode("utf-8")).hexdigest()
+                   for path, source in record["code_snapshot"].items()}
+    code_identity_payload = {"files": saved_files}
+    if record.get("code_identity_version", 1) == 1:
+        code_identity_payload["git_commit"] = record["git_commit"]
+    if (saved_files != record["code_files"]
+            or sha256(json_bytes(code_identity_payload)).hexdigest() != record["code_hash"]):
         raise ValueError("代码身份已变化，请使用新别名重新冻结。")
+    if not historical:
+        current = {path.relative_to(root).as_posix(): digest(path) for directory in ("src", "workflow")
+                   for path in (root / directory).rglob("*.py")}
+        changed = significant_changes(saved_files, current)
+        if changed:
+            raise ValueError(f"科学或调度代码身份已变化，请使用新别名重新冻结：{', '.join(sorted(changed))}")
     from src.M6.scr_method_lock import resolve_rectangle_method_lock
     if resolve_rectangle_method_lock(root,plan,params,record["code_hash"])!=record.get("method_lock_audit"):
         raise ValueError("主评价方法证据与M0冻结不一致。")
@@ -150,6 +154,14 @@ def run_era5land(root, plan, config_path, params, load_config, progress):
     evidence_bytes = evidence_path.read_bytes() if evidence_path.is_file() else None
     evidence = load_config(evidence_path, content=evidence_bytes) if evidence_bytes is not None else {}
     evidence_hash = sha256(evidence_bytes).hexdigest() if evidence_bytes is not None else None
+    chirps_config = params.get("native_chirps", {})
+    chirps_evidence_path = root / chirps_config.get("evidence", "metadata/local/chirps_sources.yaml")
+    chirps_evidence_bytes = chirps_evidence_path.read_bytes() if chirps_evidence_path.is_file() else None
+    chirps_evidence_hash = sha256(chirps_evidence_bytes).hexdigest() if chirps_evidence_bytes else None
+    gldas_config = params.get("native_gldas", {})
+    gldas_evidence_path = root / gldas_config.get("evidence", "metadata/local/gldas_sources.yaml")
+    gldas_evidence_bytes = gldas_evidence_path.read_bytes() if gldas_evidence_path.is_file() else None
+    gldas_evidence_hash = sha256(gldas_evidence_bytes).hexdigest() if gldas_evidence_bytes else None
     base = {key: record[key] for key in ("run_id", "params_hash", "code_hash")}
     base["random_seed_id"] = params["random"]["seed_id"]
 
@@ -187,6 +199,10 @@ def run_era5land(root, plan, config_path, params, load_config, progress):
         reused_m1 = m1 is not None
         if m1 is not None and m1["evidence_sha256"] != evidence_hash:
             raise ValueError("来源登记已变化，请使用新别名重新验收。")
+        if m1 is not None and m1.get("chirps_evidence_sha256") != chirps_evidence_hash:
+            raise ValueError("CHIRPS 来源登记已变化，请使用新别名重新验收。")
+        if m1 is not None and m1.get("gldas_evidence_sha256") != gldas_evidence_hash:
+            raise ValueError("GLDAS 来源登记已变化，请使用新别名重新验收。")
         if m1 is None:
             started = monotonic()
             emit(progress, "M1", "原始数据验收")
@@ -194,11 +210,134 @@ def run_era5land(root, plan, config_path, params, load_config, progress):
                                                             plan.get("runtime"))
             status = "passed" if not missing else (
                 "failed" if any(row["audit_status"] == "failed" for row in files) else "exited")
+            chirps = None
+            chirps_lineage = []
+            chirps_failure = None
+            if chirps_evidence_bytes:
+                try:
+                    from src.M1.scr_audit_alternative import audit_chirps_netcdf
+                    entry = load_config(chirps_evidence_path, content=chirps_evidence_bytes)
+                    source = (root / chirps_config["source_path"]).resolve()
+                    if (not source.is_relative_to(root / "data/raw") or not source.is_file()
+                            or entry.get("status") != "verified" or entry.get("product") != "chirps20"
+                            or entry.get("path") != chirps_config["source_path"]
+                            or not all(entry.get(k) for k in ("source_url", "download_date", "license", "sha256"))):
+                        raise ValueError("CHIRPS 来源登记不完整或路径无效。")
+                    if digest(source) != entry["sha256"]:
+                        raise ValueError("CHIRPS 来源哈希不符。")
+                    for item in entry.get("lineage", []):
+                        path = (root / item["path"]).resolve()
+                        if not path.is_relative_to(root / "metadata/local") or not path.is_file() or digest(path) != item["sha256"]:
+                            raise ValueError("CHIRPS 上游清单或一致性记录的哈希不符。")
+                        chirps_lineage.append(file_record(path))
+                    emit(progress, "M1", "验收 CHIRPS 原生数据")
+                    start = min(params["time"]["year_start"], params["clim"]["base_window"][0])
+                    stop = max(params["time"]["year_end"], params["clim"]["base_window"][1])
+                    chirps = audit_chirps_netcdf(source, date(start, 1, 1), date(stop, 12, 31),
+                                                  chirps_config["resolution_deg"], bbox=bbox)
+                    if chirps["status"] != "native_checks_passed" or digest(source) != entry["sha256"]:
+                        raise ValueError("CHIRPS 原生数据未通过验收或验收期间文件已变化。")
+                    source_id = "chirps20:daily_subset"
+                    files.append({"file_id": source_id, "product_code": "chirps20", "collection_version": "2.0",
+                        "native_variable_names": "precip", "time_start": chirps["first"], "time_end": chirps["last"],
+                        "download_date": str(entry["download_date"]), "source_url": entry["source_url"],
+                        "file_path": chirps_config["source_path"], "file_size_bytes": source.stat().st_size,
+                        "sha256": entry["sha256"], "native_resolution": chirps_config["resolution_deg"],
+                        "crs": "OGC:CRS84", "lat_direction": "descending", "lon_direction": "ascending",
+                        "timestamp_meaning": "日开始", "accumulation_type": "daily_rate", "unit_source": "mm/day",
+                    "fill_value": chirps["fill_value"], "scale_factor": chirps["scale_factor"],
+                    "add_offset": chirps["add_offset"],
+                        "license": entry["license"], "access_status": "allowed", "audit_status": "accepted",
+                        "audit_note": "用户裁剪并打包的子集；源清单与逐日一致性记录绑定至 M1 回执。"})
+                    checks.append({"source_id": source_id, "file_sha256": entry["sha256"], "product_code": "chirps20",
+                        "collection": "2.0", **dict.fromkeys(("variable_check", "dimension_check", "coordinate_check",
+                        "time_check", "unit_check", "fill_check", "physical_range_check"), "passed"),
+                        "qc_decode_check": "not_applicable", "acceptance_status": "accepted",
+                        "reviewer": "M1自动元数据与数值审计", "accepted_at_utc": str(entry.get("verification_date", ""))})
+                    mappings.append({"mapping_id": "chirps20:2.0:precip:mm/day", "product_code": "chirps20",
+                        "collection_version": "2.0", "native_variable_name": "precip", "canonical_field": "p_mm_day",
+                        "native_unit": "mm/day", "canonical_unit": "mm/day", "scale_factor": 1, "add_offset": 0,
+                        "sign_rule": "identity", "accumulation_type": "daily_rate", "metadata_source": entry["source_url"],
+                        "verified_by": "M1自动元数据与数值审计", "verification_date": str(entry.get("verification_date", "")),
+                        "mapping_status": "accepted", "note": "日时间步为一天；缺测依据变量元数据。"})
+                except (OSError, ValueError, KeyError, RuntimeError, TypeError) as error:
+                    chirps_failure = str(error) or type(error).__name__
+                    chirps = None
+                    status = "failed"
+                    missing.append({"product_code": "chirps20", "file_path": chirps_config.get("source_path", ""), "reason": chirps_failure})
+            gldas, gldas_records, gldas_lineage = None, [], []
+            if gldas_evidence_bytes:
+                from src.M1.scr_audit_alternative import audit_gldas_sequence
+                try:
+                    entry_g = load_config(gldas_evidence_path, content=gldas_evidence_bytes)
+                    inventory = (root / entry_g["inventory_path"]).resolve()
+                    if (entry_g.get("status") != "verified" or entry_g.get("product") != "gldas21"
+                            or entry_g.get("source_dir") != gldas_config["source_dir"]
+                            or not all(entry_g.get(k) for k in ("source_url", "download_date", "license", "inventory_sha256"))
+                            or not inventory.is_relative_to(root / "metadata/local") or not inventory.is_file()
+                            or digest(inventory) != entry_g["inventory_sha256"]):
+                        raise ValueError("GLDAS 来源登记不完整或清单哈希不符。")
+                    with inventory.open(encoding="utf-8-sig", newline="") as handle:
+                        hashes = {row["file_path"]: row["sha256"] for row in csv.DictReader(handle)
+                                  if row["product_code"] == "gldas21"}
+                    gldas_lineage = [file_record(inventory)]
+                    start = min(params["time"]["year_start"], params["clim"]["base_window"][0])
+                    stop = max(params["time"]["year_end"], params["clim"]["base_window"][1])
+                    emit(progress, "M1", "验收 GLDAS 原生数据")
+                    gldas, gldas_records = audit_gldas_sequence(root, gldas_config["source_dir"], hashes,
+                        datetime(start, 1, 1), datetime(stop + 1, 1, 1),
+                        step_hours=gldas_config["step_hours"], resolution=gldas_config["resolution_deg"],
+                        bbox=bbox, digest=digest,
+                        progress=lambda done, total, name: emit(progress, "M1", "验收 GLDAS 原生数据", name,
+                                                               done=done, total=total, unit="文件"))
+                    for row in gldas_records:
+                        source_id = "gldas21:" + row["time"]
+                        files.append({"file_id": source_id, "product_code": "gldas21", "collection_version": "2.1",
+                            "native_variable_names": "SoilMoi0_10cm_inst;SoilMoi10_40cm_inst;SoilMoi40_100cm_inst;SoilMoi100_200cm_inst;Rainf_f_tavg;Evap_tavg;Qs_acc;Qsb_acc",
+                            "time_start": row["time"], "time_end": row["time"], "download_date": str(entry_g["download_date"]),
+                            "source_url": entry_g["source_url"], "file_path": row["path"], "file_size_bytes": row["size"],
+                            "sha256": row["sha256"], "native_resolution": gldas_config["resolution_deg"],
+                            "time_zone": "UTC", "timestamp_meaning": "有效时间；通量向后3小时", "license": entry_g["license"],
+                            "unit_source": "土壤水与径流 kg m-2；降水与蒸散 kg m-2 s-1",
+                            "fill_value": row.get("fill_value", ""), "scale_factor": row.get("scale_factor", ""),
+                            "add_offset": row.get("add_offset", ""),
+                            "access_status": "allowed", "audit_status": "accepted",
+                            "audit_note": f"time_bnds存在={row['time_bounds_present']}；蒸散负值数={row['negative_evap_count']}"})
+                        checks.append({"source_id": source_id, "file_sha256": row["sha256"], "product_code": "gldas21",
+                            "collection": "2.1", **dict.fromkeys(("variable_check", "dimension_check", "coordinate_check",
+                            "time_check", "unit_check", "fill_check", "physical_range_check"), "passed"),
+                            "qc_decode_check": "not_applicable", "acceptance_status": "accepted",
+                            "reviewer": "M1自动元数据与数值审计", "accepted_at_utc": str(entry_g.get("verification_date", "")),
+                            "physical_range_check": "flagged_negative_evap" if row["negative_evap_count"] else "passed",
+                            "time_check": "passed_metadata_bounds_absent" if not row["time_bounds_present"] else "passed"})
+                    gl_fields = {
+                        "SoilMoi0_10cm_inst": ("sm_l1_mm", "kg m-2", "mm", 1, "instant"),
+                        "SoilMoi10_40cm_inst": ("sm_l2_mm", "kg m-2", "mm", 1, "instant"),
+                        "SoilMoi40_100cm_inst": ("sm_l3_mm", "kg m-2", "mm", 1, "instant"),
+                        "SoilMoi100_200cm_inst": ("sm_deep_mm", "kg m-2", "mm", 1, "instant"),
+                        "Rainf_f_tavg": ("p_mm", "kg m-2 s-1", "mm/3h", gldas_config["step_hours"] * 3600, "backward_mean_rate"),
+                        "Evap_tavg": ("et_loss_mm", "kg m-2 s-1", "mm/3h", gldas_config["step_hours"] * 3600, "backward_mean_rate"),
+                        "Qs_acc": ("runoff_surface_mm", "kg m-2", "mm/3h", 1, "backward_accumulation"),
+                        "Qsb_acc": ("runoff_subsurface_mm", "kg m-2", "mm/3h", 1, "backward_accumulation")}
+                    for field, (canonical, unit, target_unit, scale, accumulation) in gl_fields.items():
+                        mappings.append({"mapping_id": f"gldas21:2.1:{field}", "product_code": "gldas21",
+                            "collection_version": "2.1", "native_variable_name": field, "canonical_field": canonical,
+                            "native_unit": unit, "canonical_unit": target_unit, "scale_factor": scale,
+                            "add_offset": 0, "sign_rule": "identity", "accumulation_type": accumulation,
+                            "metadata_source": entry_g["source_url"], "mapping_status": "accepted",
+                            "verified_by": "M1自动元数据与数值审计", "verification_date": str(entry_g.get("verification_date", "")),
+                            "note": "保留蒸散负值并审计；时间边界缺失时采用已核验的向后3小时元数据。"})
+                except (OSError, ValueError, KeyError, RuntimeError, TypeError) as error:
+                    gldas = {"status": "failed", "reason": str(error)}
+                    missing.append({"product_code": "gldas21", "reason": str(error)})
+                    status = "failed"
             coverage = []
             first, last = era5land_years(params)
             for year in range(first, last + 1):
-                annual = [row for row in files if row["time_start"].startswith(str(year))]
-                annual_missing = [row["period"] for row in missing if row["period"].startswith(str(year))]
+                annual = [row for row in files if row.get("product_code") == "era5land"
+                          and row["time_start"].startswith(str(year))]
+                annual_missing = [row.get("period", "") for row in missing
+                                  if row.get("product_code") == "era5land" and row.get("period", "").startswith(str(year))]
                 coverage.append({"product_code": "era5land", "year": year,
                     "n_source_files_expected": len(annual),
                     "n_source_files_received": sum("sha256" in row for row in annual),
@@ -208,16 +347,34 @@ def run_era5land(root, plan, config_path, params, load_config, progress):
                     "coverage_status": "pending" if annual_missing else "native_time_checked"})
             for name in ("mcd12q1", "mcd12q2", "mcd15a3h", "soilgrids", "nasadem", "gldas21",
                          "chirps20", "mod13q1", "station", "circulation"):
+                if name == "chirps20" and chirps is not None:
+                    coverage.append({"product_code": name, "coverage_status": "native_time_checked"})
+                    continue
+                if name == "chirps20" and chirps_failure is not None:
+                    coverage.append({"product_code": name, "coverage_status": "failed"})
+                    continue
+                if name == "gldas21" and gldas is not None:
+                    coverage.append({"product_code": name, "coverage_status": gldas["status"]})
+                    continue
                 coverage.append({"product_code": name, "coverage_status": "conditional_skipped"})
                 missing.append({"product_code": name, "reason": "该产品未接入本次 ERA5-Land 验收。"})
-            accepted = sum(row["audit_status"] == "accepted" for row in files)
+            primary_files = [row for row in files if row.get("product_code") == "era5land"]
+            accepted = sum(row["audit_status"] == "accepted" for row in primary_files)
             reports = {"source_file_manifest": files, "source_variable_map": mappings,
                        "sop_native_acceptance": checks, "m1_missing_files": missing,
                        "sop_product_coverage": coverage,
-                       "m1_data_coverage": [{"product_code": "era5land", "n_expected": len(files),
-                                             "n_received": sum("sha256" in row for row in files),
-                                             "n_accepted": accepted, "coverage_status": status}],
-                       "m1_sample_flow": [{"stage": "原生文件验收", "n_before": len(files),
+                       "m1_data_coverage": [{"product_code": "era5land", "n_expected": len(primary_files),
+                                             "n_received": sum("sha256" in row for row in primary_files),
+                                             "n_accepted": accepted, "coverage_status": status}] + ([
+                                             {"product_code": "chirps20", "n_expected": 1, "n_received": 1,
+                                              "n_accepted": 1, "coverage_status": "native_time_checked"}] if chirps else
+                                              ([{"product_code": "chirps20", "n_expected": 1,
+                                                 "n_received": int((root / chirps_config.get("source_path", "")).is_file()),
+                                                 "n_accepted": 0, "coverage_status": "failed"}] if chirps_failure else [])) + ([
+                                             {"product_code": "gldas21", "n_expected": gldas.get("n_files"),
+                                              "n_received": len(gldas_records), "n_accepted": len(gldas_records),
+                                              "coverage_status": gldas["status"]}] if gldas else []),
+                       "m1_sample_flow": [{"stage": "原生文件验收", "n_before": len(primary_files),
                                             "n_after": accepted, "reason": "文件缺失或验收待完成"}]}
             emit(progress, "M1", "写入验收报告")
             output_files = []
@@ -226,9 +383,34 @@ def run_era5land(root, plan, config_path, params, load_config, progress):
                 emit(progress, "M1", "写入验收报告", operation="写入", path=path)
                 atomic_write(path, csv_bytes(schema[name]["columns"], rows))
                 output_files.append(file_record(path))
+            if chirps is not None:
+                path = output / "reports" / "m1_chirps_native_audit.json"
+                atomic_write(path, json_bytes({**chirps, "source": file_record(source),
+                                              "evidence_sha256": chirps_evidence_hash,
+                                              "lineage": chirps_lineage}))
+                output_files.append(file_record(path))
+            elif chirps_failure is not None:
+                path = output / "reports" / "m1_chirps_native_audit.json"
+                atomic_write(path, json_bytes({"status": "failed", "reason": chirps_failure,
+                                              "evidence_sha256": chirps_evidence_hash}))
+                output_files.append(file_record(path))
+            if gldas is not None:
+                path = output / "reports" / "m1_gldas_native_audit.json"
+                atomic_write(path, json_bytes({**gldas, "evidence_sha256": gldas_evidence_hash,
+                                              "lineage": gldas_lineage}))
+                output_files.append(file_record(path))
+            input_records = [{"path": row["file_path"], "sha256": row["sha256"]}
+                             for row in files if "sha256" in row] + chirps_lineage + gldas_lineage
+            unique_inputs = {}
+            for item in input_records:
+                if item["path"] in unique_inputs and unique_inputs[item["path"]] != item["sha256"]:
+                    raise ValueError(f"M1 输入同一路径登记了不同哈希：{item['path']}")
+                unique_inputs[item["path"]] = item["sha256"]
             m1 = {**base, "module_id": "M1", "status": status, "evidence_sha256": evidence_hash,
-                  "input_files": [{"path": row["file_path"], "sha256": row["sha256"]}
-                                  for row in files if "sha256" in row], "output_files": output_files}
+                  "chirps_evidence_sha256": chirps_evidence_hash, "chirps_audit": chirps,
+                  "gldas_evidence_sha256": gldas_evidence_hash, "gldas_audit": gldas,
+                  "input_files": [{"path": path, "sha256": value} for path, value in unique_inputs.items()],
+                  "output_files": output_files}
             emit(progress, "M1", "发布验收回执")
             publish("M1", m1, started)
         emit(progress, "M1", "验收结束",
@@ -275,10 +457,36 @@ def run_era5land(root, plan, config_path, params, load_config, progress):
                         emit(progress, "M2", "日候归并")
                         prepare_era5land(root, stage, params, bbox, schema, progress, plan.get("runtime"),
                                         study_geometry=record.get("study_area_audit", {}).get("geometry"))
+                        if m1.get("chirps_audit"):
+                            import pyarrow.parquet as pq
+                            from src.M2.scr_prepare_alternative import write_chirps_table
+                            grid = pq.read_table(stage / "grid_manifest.parquet",
+                                                 columns=["grid_version", "grid_id", "lon", "lat"]).to_pylist()
+                            emit(progress, "M2", "处理 CHIRPS 日候降水")
+                            write_chirps_table(root / chirps_config["source_path"],
+                                               stage / "precip_pentad_era5land__chirps20.parquet", grid, params,
+                                               study_geometry=record.get("study_area_audit", {}).get("geometry"))
+                        gldas_m2 = None
+                        if (m1.get("gldas_audit") or {}).get("status") == "native_checks_passed":
+                            from src.M2.scr_prepare_gldas import prepare_gldas
+                            emit(progress, "M2", "处理 GLDAS 日候水量")
+                            gldas_m2 = prepare_gldas(root / gldas_config["source_dir"], stage, params, bbox,
+                                stage / "grid_manifest.parquet",
+                                study_geometry=record.get("study_area_audit", {}).get("geometry"),
+                                progress=lambda done, total, detail: emit(progress, "M2", "处理 GLDAS 日候水量", detail,
+                                                                         done=done, total=total, unit="候"))
+                            if m1.get("chirps_audit"):
+                                from src.M2.scr_prepare_gldas import combine_gldas_chirps
+                                emit(progress, "M2", "组合 GLDAS 与 CHIRPS")
+                                combine_gldas_chirps(stage / "grid_pentad_base_gldas21__gldas21.parquet",
+                                    stage / "precip_pentad_era5land__chirps20.parquet",
+                                    stage / "gldas_nonprecip_coverage.parquet",
+                                    stage / "grid_pentad_base_gldas21__chirps20.parquet", params)
                         verify_raw("复核原始输入")
                         emit(progress, "M2", "写入预处理清单", operation="写入", path=stage / "run.json")
                         atomic_write(stage / "run.json", json_bytes({**identity, "module": "M2",
                                                                     "status": "passed", "upstream": m1_link,
+                                                                    "gldas_audit": gldas_m2,
                                                                     "table_sha256": {path.name: digest(path)
                                                                                         for path in stage.glob("*.parquet")}}))
                         stage.rename(destination)
@@ -289,6 +497,14 @@ def run_era5land(root, plan, config_path, params, load_config, progress):
             saved = json.loads((destination / "run.json").read_bytes())
             expected = {"grid_manifest.parquet", "time_pentad_calendar.parquet", "run.json",
                         "grid_day_era5land.parquet", "grid_pentad_base_era5land.parquet", "study_area_sample_flow.parquet"}
+            if m1.get("chirps_audit"):
+                expected.add("precip_pentad_era5land__chirps20.parquet")
+            if (m1.get("gldas_audit") or {}).get("status") == "native_checks_passed":
+                expected.update({"grid_manifest_gldas_native_025.parquet",
+                    "grid_pentad_base_gldas21__gldas21.parquet", "grid_pentad_base_gldas_native_025.parquet",
+                    "gldas_native_overlap.parquet", "gldas_nonprecip_coverage.parquet"})
+                if m1.get("chirps_audit"):
+                    expected.add("grid_pentad_base_gldas21__chirps20.parquet")
             if (saved.get("upstream") != m1_link or saved.get("run_id") != record["run_id"]
                     or {path.name for path in destination.iterdir()} != expected
                     or saved.get("table_sha256") != {path.name: digest(path)

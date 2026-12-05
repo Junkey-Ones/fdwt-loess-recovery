@@ -10,6 +10,7 @@ from src.M7.scr_denoise_calibration import simulate,fit_replicate,summarize,run_
 
 def parameters():
     p=load_config(DEFAULT_CONFIG)
+    p.pop("q3_vertical", None)  # 本组测试针对转向前的 LAI 及交互模型。
     p["lai"]["calibration"].update(block_count=12,event_years=[2008,2013],events_per_cluster=2)
     p["covariates"]["core"] = []
     p["block"]["bootstrap_n"] = 2

@@ -16,3 +16,6 @@ dependencies:
   - rasterio
   - shapely>=2
   - pyproj
+  - pip
+  - pip:
+      - pywebview==6.2.1

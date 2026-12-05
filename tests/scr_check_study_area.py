@@ -93,6 +93,31 @@ def test_pending_provenance_is_not_release(tmp_path):
     assert audit_study_area(tmp_path,params,"loess_plateau")["formal_release"]
 
 
+def test_unpacked_boundary_tracks_all_members(tmp_path, monkeypatch):
+    """解压边界各成员均受哈希保护，任何成员变更不能继续放行。"""
+    from hashlib import sha256
+    from pyproj import CRS
+    from src.M0 import scr_study_area
+    directory = tmp_path / "boundary"
+    directory.mkdir()
+    values = {"fr.shp": b"synthetic shp", "fr.prj": CRS.from_epsg(4326).to_wkt().encode(),
+              "fr.shp.xml": b"synthetic xml"}
+    for name, content in values.items():
+        (directory / name).write_bytes(content)
+    params = load_config(DEFAULT_CONFIG)
+    opt = params["study_area"]["options"]["loess_plateau"]
+    hashes = {name: sha256(content).hexdigest() for name, content in values.items()}
+    opt.update(source_kind="directory_shapefile", source_path="boundary", member_sha256=hashes,
+               source_sha256=hashes["fr.shp"])
+    monkeypatch.setattr(scr_study_area, "read_polygon_shp",
+                        lambda content: (shapely.box(103, 35, 104, 36), 1., ["Valid Geometry"], 1))
+    result = audit_study_area(tmp_path, params, "loess_plateau")
+    assert result["formal_release"] and len(result["external_input_sha256"]) == 3
+    (directory / "fr.prj").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="哈希不符"):
+        audit_study_area(tmp_path, params, "loess_plateau")
+
+
 def test_supplement_identity_rejects_changed_science_and_preserves_legacy_rectangle(tmp_path):
     """外部表绑定配置、边界与变体；旧矩形无降噪登记保持兼容。"""
     from hashlib import sha256

@@ -68,6 +68,7 @@ def test_relink_rejects_conflicting_support_for_same_cluster():
 
 def test_real_q3_fitter_retains_annual_failure_audit():
     p=load_config(DEFAULT_CONFIG);p["covariates"]["core"]=[]
+    p.pop("q3_vertical", None)  # 测试历史 LAI 测量扰动模型。
     years=list(range(2005,2010))
     event=dict(episode_id="a",grid_id="g",year=2010,route1_FR_eligible=True,F_R=False,
                F_R_subtype=None,route1_A_eligible=True)

@@ -223,6 +223,20 @@ DESKTOP_HTML = """<!DOCTYPE html>
     display: flex;
   }
 
+  /* 无标题栏窗口使用透明边缘进行系统级缩放。 */
+  .resize-edge { position: fixed; z-index: 9999; touch-action: none; }
+  .resize-n, .resize-s { left: 10px; right: 10px; height: 6px; cursor: ns-resize; }
+  .resize-n { top: 0; } .resize-s { bottom: 0; }
+  .resize-w, .resize-e { top: 10px; bottom: 10px; width: 6px; cursor: ew-resize; }
+  .resize-w { left: 0; } .resize-e { right: 0; }
+  .resize-nw, .resize-ne, .resize-sw, .resize-se { width: 10px; height: 10px; }
+  .resize-nw { top: 0; left: 0; cursor: nwse-resize; }
+  .resize-ne { top: 0; right: 0; cursor: nesw-resize; }
+  .resize-sw { bottom: 0; left: 0; cursor: nesw-resize; }
+  .resize-se { bottom: 0; right: 0; cursor: nwse-resize; }
+  .workspace { overflow-y: auto; }
+  .grid-two, .grid-run { min-height: 470px; }
+
   /* ==================== 页面章节标题行 ==================== */
   .section-header {
     display: flex;
@@ -270,7 +284,7 @@ DESKTOP_HTML = """<!DOCTYPE html>
 
   .grid-run {
     display: grid;
-    grid-template-columns: 0.94fr 1.06fr;
+    grid-template-columns: minmax(0, 0.94fr) minmax(0, 1.06fr);
     gap: 16px;
     flex: 1;
     min-height: 0;
@@ -281,6 +295,12 @@ DESKTOP_HTML = """<!DOCTYPE html>
     flex-direction: column;
     gap: 14px;
     min-height: 0;
+    min-width: 0;
+  }
+
+  @media (max-width: 760px) {
+    .grid-two, .grid-run { grid-template-columns: minmax(0, 1fr); }
+    .grid-run { min-height: 720px; }
   }
 
   /* ==================== 现代圆角卡片 ==================== */
@@ -292,6 +312,7 @@ DESKTOP_HTML = """<!DOCTYPE html>
     display: flex;
     flex-direction: column;
     min-height: 0;
+    min-width: 0;
     overflow: hidden;
   }
 
@@ -911,6 +932,22 @@ DESKTOP_HTML = """<!DOCTYPE html>
     color: var(--text-body);
     margin-bottom: 10px;
     flex-shrink: 0;
+    min-width: 0;
+    width: 100%;
+    height: 20px;
+  }
+
+  .step-live-line svg {
+    flex: 0 0 16px;
+  }
+
+  #live-state-text {
+    display: block;
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .step-box {
@@ -943,15 +980,6 @@ DESKTOP_HTML = """<!DOCTYPE html>
   .log-line {
     white-space: pre-wrap;
     word-break: break-all;
-  }
-
-  .log-num {
-    display: inline-block;
-    width: 28px;
-    text-align: right;
-    margin-right: 10px;
-    color: #94a3b8;
-    user-select: none;
   }
 
   .lvl-INFO { color: #2563eb; font-weight: 600; }
@@ -1642,6 +1670,7 @@ DESKTOP_HTML = """<!DOCTYPE html>
               <span class="card-title">完整运行记录</span>
             </div>
             <div class="card-body">
+              <div id="console-limit-note" style="display:none; color:#64748b; font-size:12px; padding:0 10px 3px;">界面仅保留最近 1000 条记录</div>
               <div class="console-box" id="console-box"></div>
             </div>
           </div>
@@ -1673,6 +1702,8 @@ DESKTOP_HTML = """<!DOCTYPE html>
     pollTimer: null,
     isRunning: false,
     isMaximized: false,
+    shutdownAfterRun: false,
+    shutdownScheduled: false,
   };
 
   function showToast(msg) {
@@ -1737,6 +1768,10 @@ DESKTOP_HTML = """<!DOCTYPE html>
       footer.innerHTML = `
         <button type="button" class="btn btn-secondary" id="btn-exit">退出</button>
         <div class="footer-right-group">
+          <label style="display:flex;align-items:center;gap:7px;margin-right:12px;white-space:nowrap;">
+            <input type="checkbox" id="shutdown-after-run" ${state.shutdownAfterRun ? "checked" : ""} />
+            运行结束后 3 分钟关机
+          </label>
           <button type="button" class="btn btn-primary" id="btn-review">
             <span>核对运行计划</span>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
@@ -1748,6 +1783,9 @@ DESKTOP_HTML = """<!DOCTYPE html>
       `;
       document.getElementById("btn-exit").onclick = () => window.pywebview.api.close_window();
       document.getElementById("btn-review").onclick = submitReview;
+      document.getElementById("shutdown-after-run").onchange = e => {
+        state.shutdownAfterRun = e.target.checked;
+      };
     } else if (state.page === 2) {
       const r = state.reviewData || {};
       let rightButtons = "";
@@ -1804,6 +1842,7 @@ DESKTOP_HTML = """<!DOCTYPE html>
           <span>返回运行向导</span>
         </button>
         <div class="footer-right-group">
+          ${state.shutdownScheduled ? '<button type="button" class="btn btn-secondary" id="btn-cancel-shutdown">取消关机</button>' : ""}
           <button type="button" class="btn btn-danger" id="btn-stop" ${state.isRunning ? "" : "disabled"}>
             <span>请求停止</span>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
@@ -1818,6 +1857,15 @@ DESKTOP_HTML = """<!DOCTYPE html>
         switchPage(1);
       };
       document.getElementById("btn-stop").onclick = confirmStop;
+      const cancelShutdown = document.getElementById("btn-cancel-shutdown");
+      if (cancelShutdown) cancelShutdown.onclick = async () => {
+        const result = await window.pywebview.api.cancel_shutdown();
+        if (result.ok) {
+          state.shutdownScheduled = false;
+          renderFooter();
+          showToast("已取消关机");
+        } else showModal("无法取消关机", result.error, [{ label: "确定", cls: "btn-primary" }]);
+      };
     }
   }
 
@@ -2019,7 +2067,7 @@ DESKTOP_HTML = """<!DOCTYPE html>
   }
 
   async function launchRun(freeze, dryRun) {
-    const res = await window.pywebview.api.start_run(freeze, dryRun);
+    const res = await window.pywebview.api.start_run(freeze, dryRun, state.shutdownAfterRun);
     if (!res.ok) {
       showModal("无法启动运行", res.error || "启动失败。", [{ label: "确定", cls: "btn-primary" }]);
       return;
@@ -2027,6 +2075,7 @@ DESKTOP_HTML = """<!DOCTYPE html>
     state.isRunning = true;
     document.getElementById("run-alias-badge").textContent = res.run_alias;
     document.getElementById("console-box").innerHTML = "";
+    document.getElementById("console-limit-note").style.display = "none";
     document.getElementById("step-list-box").innerHTML = "";
     document.getElementById("mod-status-list").innerHTML = "";
     document.getElementById("live-state-text").textContent = "准备运行……";
@@ -2066,7 +2115,9 @@ DESKTOP_HTML = """<!DOCTYPE html>
     const snap = await window.pywebview.api.poll_status();
     if (!snap) return;
 
-    document.getElementById("live-state-text").textContent = snap.state_text;
+    const liveState = document.getElementById("live-state-text");
+    liveState.textContent = snap.state_text;
+    liveState.title = snap.state_text;
     document.getElementById("timing-text").textContent = snap.timing_text;
     document.getElementById("progress-pct").textContent = snap.pct_text;
     document.getElementById("progress-sub").textContent = snap.sub_text;
@@ -2138,21 +2189,28 @@ DESKTOP_HTML = """<!DOCTYPE html>
     if (snap.new_logs && snap.new_logs.length > 0) {
       const consoleBox = document.getElementById("console-box");
       const atBottom = consoleBox.scrollHeight - consoleBox.scrollTop - consoleBox.clientHeight < 28;
+      const fragment = document.createDocumentFragment();
       snap.new_logs.forEach(entry => {
         const line = document.createElement("div");
         line.className = "log-line";
-        const num = document.createElement("span");
-        num.className = "log-num";
-        num.textContent = entry.line;
         const lvl = document.createElement("span");
         lvl.className = "lvl-" + entry.level;
         lvl.textContent = `[${entry.level.padEnd(5, " ")}] `;
         const msg = document.createTextNode(entry.module ? `${entry.module}  ${entry.text}` : entry.text);
-        line.appendChild(num);
         line.appendChild(lvl);
         line.appendChild(msg);
-        consoleBox.appendChild(line);
+        fragment.appendChild(line);
       });
+      consoleBox.appendChild(fragment);
+      // 限制页面节点数量，日志文件仍由各模块独立保存。
+      const maxVisible = 1000;
+      const excess = consoleBox.children.length - maxVisible;
+      if (excess > 0) {
+        document.getElementById("console-limit-note").style.display = "block";
+        const previousHeight = consoleBox.scrollHeight;
+        for (let i = 0; i < excess; i++) consoleBox.firstElementChild.remove();
+        if (!atBottom) consoleBox.scrollTop -= previousHeight - consoleBox.scrollHeight;
+      }
       if (atBottom) {
         consoleBox.scrollTop = consoleBox.scrollHeight;
       }
@@ -2160,6 +2218,8 @@ DESKTOP_HTML = """<!DOCTYPE html>
 
     if (snap.finished) {
       state.isRunning = false;
+      state.shutdownScheduled = !!snap.shutdown_scheduled;
+      if (snap.shutdown_message) showToast(snap.shutdown_message);
       stopPolling();
       renderFooter();
     }
@@ -2189,6 +2249,45 @@ DESKTOP_HTML = """<!DOCTYPE html>
                                   [{ label: "确定", cls: "btn-primary" }]);
   }, 12000);
   window.addEventListener("pywebviewready", async () => {
+    for (const direction of ["n", "s", "w", "e", "nw", "ne", "sw", "se"]) {
+      const edge = document.createElement("div");
+      edge.className = "resize-edge resize-" + direction;
+      let drag = null;
+      let latest = null;
+      let sending = false;
+      const send = async () => {
+        if (sending || !latest) return;
+        sending = true;
+        while (latest) {
+          const bounds = latest;
+          latest = null;
+          await window.pywebview.api.resize_window(bounds);
+        }
+        sending = false;
+      };
+      edge.addEventListener("pointerdown", async event => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        edge.setPointerCapture(event.pointerId);
+        const initial = {x: event.screenX, y: event.screenY, pointer: event.pointerId};
+        drag = initial;
+        const bounds = await window.pywebview.api.window_bounds();
+        if (drag === initial) initial.bounds = bounds;
+      });
+      edge.addEventListener("pointermove", event => {
+        if (!drag || !drag.bounds || drag.pointer !== event.pointerId) return;
+        const b = drag.bounds;
+        const dx = event.screenX - drag.x, dy = event.screenY - drag.y;
+        const width = Math.max(600, b.width + (direction.includes("e") ? dx : direction.includes("w") ? -dx : 0));
+        const height = Math.max(480, b.height + (direction.includes("s") ? dy : direction.includes("n") ? -dy : 0));
+        latest = {x: direction.includes("w") ? b.x + b.width - width : b.x,
+                  y: direction.includes("n") ? b.y + b.height - height : b.y, width, height};
+        send().catch(() => { sending = false; });
+      });
+      edge.addEventListener("pointerup", () => { drag = null; });
+      edge.addEventListener("pointercancel", () => { drag = null; });
+      document.body.appendChild(edge);
+    }
     renderFooter();
 
     // 绑定顶部蓝色卡片右上角窗口控制三键及双击最大化
@@ -2298,6 +2397,8 @@ class WebDesktopBridge:
         self.log_line = 0
         self.terminal_state = None
         self.is_maximized = False
+        self.shutdown_scheduled = False
+        self.shutdown_message = ""
 
     def get_initial_config(self):
         from .desktop_setup import available_runs
@@ -2390,11 +2491,15 @@ class WebDesktopBridge:
             "runtime_notes": list(runtime[1:3]) if runtime else [],
         }
 
-    def start_run(self, freeze=False, dry_run=False):
+    def start_run(self, freeze=False, dry_run=False, shutdown_after=False):
         if self.pending_args is None:
             return {"ok": False, "error": "缺少运行计划，请返回设置页重新核对。"}
         if self.worker and self.worker.is_alive():
             return {"ok": False, "error": "当前已有任务正在运行。"}
+        if self.shutdown_scheduled:
+            return {"ok": False, "error": "请先取消已安排的关机。"}
+        if shutdown_after and os.name != "nt":
+            return {"ok": False, "error": "运行结束后关机仅支持 Windows。"}
 
         args = self.pending_args
         args.freeze = bool(freeze)
@@ -2415,7 +2520,18 @@ class WebDesktopBridge:
         self.log_line = 0
         self.terminal_state = None
         self.meter = RunProgress()
-        self.worker = threading.Thread(target=self.execute, args=(args,), daemon=False)
+        self.shutdown_message = ""
+        def run_and_schedule():
+            self.execute(args)
+            if shutdown_after and not dry_run and not self.cancel.is_set():
+                try:
+                    subprocess.run(["shutdown", "/s", "/t", "180"], check=True,
+                                   capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    self.shutdown_scheduled = True
+                    self.shutdown_message = "已安排 3 分钟后关机，可点击取消关机。"
+                except (OSError, subprocess.CalledProcessError) as error:
+                    self.shutdown_message = f"安排关机失败：{error}"
+        self.worker = threading.Thread(target=run_and_schedule, daemon=False)
         self.worker.start()
         return {"ok": True, "run_alias": args.run_alias}
 
@@ -2431,7 +2547,9 @@ class WebDesktopBridge:
 
         pending = "已请求停止，等待当前计算到达检查点" if self.cancel.is_set() and not terminal else ""
         summary = " · ".join(
-            filter(None, (event.module, event.stage, event.detail, pending, LABELS.get(terminal, "")))
+            filter(None, (event.module, event.stage, event.detail,
+                          f"{event.operation or '文件'} {event.path}" if event.path else "",
+                          pending, LABELS.get(terminal, "")))
         )
         state_text = f"正在运行：{summary}" if summary and not terminal else (summary or "准备运行……")
 
@@ -2463,35 +2581,33 @@ class WebDesktopBridge:
         ]
 
         new_logs = []
-        while True:
+        while len(new_logs) < 300:
             try:
                 ev = self.log_events.get_nowait()
             except queue.Empty:
                 break
             level = {"failed": "ERROR", "exited": "WARN", "conditional_skipped": "WARN"}.get(ev.state, "INFO")
             msg = " · ".join(filter(None, (ev.stage, ev.detail)))
-            self.log_line += 1
-            new_logs.append({"line": self.log_line, "level": level, "module": ev.module or "", "text": msg})
+            new_logs.append({"level": level, "module": ev.module or "", "text": msg})
             if ev.path:
-                self.log_line += 1
                 new_logs.append({
-                    "line": self.log_line,
                     "level": level,
                     "module": ev.module or "",
                     "text": f"{ev.operation or '路径'}  {ev.path}",
                 })
 
         finished = False
-        try:
-            _, result = self.messages.get_nowait()
-        except queue.Empty:
-            pass
-        else:
+        result = None
+        if self.log_events.empty() and (not self.worker or not self.worker.is_alive()):
+            try:
+                _, result = self.messages.get_nowait()
+            except queue.Empty:
+                pass
+        if result is not None and (not self.worker or not self.worker.is_alive()):
             finished = True
             level = "ERROR" if (self.terminal_state == "failed") else "INFO"
             for line in (result or "").splitlines():
-                self.log_line += 1
-                new_logs.append({"line": self.log_line, "level": level, "module": "", "text": line})
+                new_logs.append({"level": level, "module": "", "text": line})
 
         if not finished and self.worker and not self.worker.is_alive() and self.messages.empty() and self.log_events.empty():
             finished = True
@@ -2506,10 +2622,23 @@ class WebDesktopBridge:
             "steps": steps,
             "new_logs": new_logs,
             "finished": finished,
+            "shutdown_scheduled": self.shutdown_scheduled,
+            "shutdown_message": self.shutdown_message,
         }
 
     def request_stop(self):
         self.cancel.set()
+        return {"ok": True}
+
+    def cancel_shutdown(self):
+        if not self.shutdown_scheduled:
+            return {"ok": False, "error": "没有由本次运行安排的关机。"}
+        try:
+            subprocess.run(["shutdown", "/a"], check=True, capture_output=True,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except (OSError, subprocess.CalledProcessError) as error:
+            return {"ok": False, "error": str(error)}
+        self.shutdown_scheduled = False
         return {"ok": True}
 
     def copy_text(self, text):
@@ -2547,6 +2676,23 @@ class WebDesktopBridge:
             except Exception:
                 pass
         return {"ok": True}
+
+    def window_bounds(self):
+        """返回当前窗口坐标和尺寸。"""
+        if not self.window or self.is_maximized:
+            return None
+        return {key: int(getattr(self.window, key)) for key in ("x", "y", "width", "height")}
+
+    def resize_window(self, bounds):
+        """应用拖拽得到的位置和尺寸。"""
+        if not self.window or self.is_maximized:
+            return
+        x, y, width, height = (int(bounds[key]) for key in ("x", "y", "width", "height"))
+        if width < 600 or height < 480:
+            return
+        if x != self.window.x or y != self.window.y:
+            self.window.move(x, y)
+        self.window.resize(width, height)
 
     def toggle_maximize(self):
         if self.window:
@@ -2703,15 +2849,16 @@ def _enable_windows_dpi_awareness():
 
 
 def _launch_pywebview():
-    """启动 Edge WebView2 无边框 1:1 界面。"""
+    """启动无标题栏、支持系统边缘缩放的 Edge WebView2 界面。"""
     bridge = WebDesktopBridge()
     window = webview.create_window(
         title="骤旱科学分析启动器",
         html=DESKTOP_HTML,
         width=1080,
         height=766,
-        min_size=(880, 620),
+        min_size=(600, 480),
         frameless=True,
+        resizable=True,
         easy_drag=False,
         background_color="#e8f0fa",
     )
@@ -2721,6 +2868,7 @@ def _launch_pywebview():
         bridge.get_initial_config, bridge.load_frozen_selection, bridge.prepare_review,
         bridge.start_run, bridge.poll_status, bridge.request_stop, bridge.copy_text,
         bridge.open_mx, bridge.minimize_window, bridge.toggle_maximize, bridge.close_window,
+        bridge.window_bounds, bridge.resize_window, bridge.cancel_shutdown,
     )
 
     def on_closing():

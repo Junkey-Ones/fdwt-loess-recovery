@@ -1,5 +1,7 @@
 # 终端面板
 
+桌面版的 PyWebView 依赖、WebView2 Runtime 安装及运行别名下拉用法见 [桌面窗口说明](desktop_panel.md)。
+
 从项目根目录运行 `.\.venv\Scripts\python.exe -m workflow.run_module` 打开桌面面板，交互及进度在窗口完成。第一页集中设置运行范围、版本、数据与规范、资源；第二页核对计划并选择预检或执行，可返回第一页修改。运行页显示模块、步骤、数量和估时，「请求停止」在下一个进度上报检查点生效，当前长计算或并行任务可能需要等待。完成后可返回设置页。
 
 终端组件位于 `workflow.terminal_panel`，以 `.\.venv\Scripts\python.exe -m workflow.run_module --terminal` 启动原终端向导。按 Ctrl+B 回到上一题，按 Ctrl+Q 或 Ctrl+C 结束向导；纯文本输入还支持「返回」「帮助」「退出」。

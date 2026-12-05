@@ -712,6 +712,7 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
         if vertical:
             from src.M7.scr_vertical_estimates import estimate_vertical
             result["q3_product_pairs"] = []
+            result["q3_native_grid"] = []
             reference_cohort = read("event_vertical_cohort")
             from src.M9.scr_paired_vertical import paired_estimates
             result["q3_cross_product"] = [dict(row, product_combo=plan["product_combo"])
@@ -725,7 +726,24 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
                                    if not vertical or not estimand.startswith("lai_")
                                    for variant in definition["specifications"]]
         missing = []
+        native_by_grid = defaultdict(set)
+        if "gldas_native_overlap" in tables:
+            for overlap in read("gldas_native_overlap", columns=["grid_id", "native_gldas_grid_id"]):
+                native_by_grid[overlap["grid_id"]].add(overlap["native_gldas_grid_id"])
         emit(progress, "M9", "跨产品事件匹配")
+
+        def product_pentads(name, events, columns):
+            """仅排序有事件的格点，迭代完成后释放该产品的候表。"""
+            grid_ids = sorted({event["grid_id"] for event in events})
+            if not grid_ids:
+                return
+            order = ["grid_version", "grid_id", "support_id", "t_abs"]
+            source = pq.read_table(supplements[name], columns=[*order, *columns],
+                                   filters=[("grid_id", "in", grid_ids)])
+            source = source.sort_by([(field, "ascending") for field in order])
+            for batch in source.to_batches(max_chunksize=8192):
+                yield from batch.to_pylist()
+
         for combo in params["products"]["combinations"]:
             if combo == params["products"]["main"]:
                 continue
@@ -735,11 +753,8 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
                 rain_table = f"precip_pentad_{combo}"
                 if rain_table in supplements:
                     from src.M9.scr_replace_precipitation import replace_precipitation
-                    order = ["grid_version", "grid_id", "support_id", "t_abs"]
-                    rain = pq.read_table(supplements[rain_table], columns=[*order, "year", "pentad", "p_mm"])
-                    rain = rain.sort_by([(field, "ascending") for field in order])
-                    rows = (row for batch in rain.to_batches(max_chunksize=8192) for row in batch.to_pylist())
-                    cohort = replace_precipitation(main, read("event_vertical_cohort"), rows, params)
+                    rows = product_pentads(rain_table, main, ["year", "pentad", "p_mm"])
+                    cohort = replace_precipitation(main, reference_cohort, rows, params)
                     result["q3_cross_product"].extend(dict(row, product_combo=combo) for row in
                         estimate_vertical(cohort, params) if row["estimand"] == "early_extreme_storage_difference")
                     result["q3_product_pairs"].extend(paired_estimates(reference_cohort, cohort, plan["product_combo"], combo, params))
@@ -774,11 +789,8 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
                 cohort = None
                 if pentad_name in supplements and grid_name in supplements:
                     from src.M9.scr_product_cohort import product_cohort
-                    order = ["grid_version", "grid_id", "support_id", "t_abs"]
-                    data = pq.read_table(supplements[pentad_name], columns=[*order, "product_combo", "deep_smp",
-                                         "sm_deep_mm", "p_mm", "p95_mm", "p95_usable"])
-                    data = data.sort_by([(field, "ascending") for field in order])
-                    rows = (r for batch in data.to_batches(max_chunksize=8192) for r in batch.to_pylist())
+                    rows = product_pentads(pentad_name, alternatives, ["product_combo", "deep_smp",
+                                          "sm_deep_mm", "p_mm", "p95_mm", "p95_usable"])
                     cohort = product_cohort(alternatives, rows, extra(grid_name), params, combo)
                 elif cohort_name in supplements:
                     cohort = extra(cohort_name)
@@ -786,7 +798,9 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
                     keys = {row["episode_id"] for row in cohort}
                     if len(keys) != len(cohort) or keys != {row["episode_id"] for row in alternatives}:
                         raise ValueError(f"替代产品的深层队列与事件库不一致：{combo}")
-                    result["q3_cross_product"].extend(dict(row, product_combo=combo)
+                    source_grids = set().union(*(native_by_grid.get(row["grid_id"], set()) for row in cohort))
+                    result["q3_cross_product"].extend(dict(row, product_combo=combo,
+                                                          n_native_grid=len(source_grids) if native_by_grid else None)
                                                       for row in estimate_vertical(cohort, params))
                 else:
                     details["vertical_missing_inputs"].append(cohort_name)
@@ -811,6 +825,25 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
         status = "descriptive_only"
         details["missing"] = missing
         if vertical:
+            native_names = ("event_master_gldas_native_025", "grid_pentad_gldas_native_025",
+                            "grid_manifest_gldas_native_025")
+            if all(name in supplements for name in native_names):
+                from src.M9.scr_product_cohort import product_cohort
+                native_events = extra(native_names[0])
+                native_rows = product_pentads(native_names[1], native_events, ["product_combo",
+                    "deep_smp", "sm_deep_mm", "p_mm", "p95_mm", "p95_usable"])
+                native_cohort = product_cohort(native_events, native_rows, extra(native_names[2]), params,
+                                                "gldas21__gldas21")
+                for row in estimate_vertical(native_cohort, params):
+                    result["q3_native_grid"].append(dict(row, grid_version=params["products"]["native_grid"],
+                        product_combo="gldas21__gldas21", soil_product="gldas21", precip_product="gldas21",
+                        depth_top_cm=params["deep"]["gldas_depth_cm"][0],
+                        depth_bottom_cm=params["deep"]["gldas_depth_cm"][1],
+                        n_native_grid=len({r["grid_id"] for r in native_cohort})))
+                details["gldas_native_grid"] = "computed"
+            else:
+                details["gldas_native_grid"] = "missing_inputs"
+                details["vertical_missing_inputs"].extend(name for name in native_names if name not in supplements)
             for row in result["q3_cross_product"]:
                 soil, rain = row["product_combo"].split("__")
                 bottom = params["deep"]["era5_depth_cm" if soil == "era5land" else "gldas_depth_cm"]
@@ -982,6 +1015,11 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
                                                               plan.get("variant", "main"),record["code_hash"]))
         m2_path = logs / "module_io_M2.json"
         index_outputs(json.loads(m2_path.read_bytes()))
+        chirps_name = "precip_pentad_era5land__chirps20"
+        if chirps_name in tables:
+            if chirps_name in supplements and supplements[chirps_name] != tables[chirps_name]:
+                raise ValueError("CHIRPS 同时存在本次 M2 和外部交接，禁止不加区分地选择。")
+            supplements[chirps_name] = tables[chirps_name]
         base_inputs = [item(m2_path), *evidence]
         if inheritance:
             base_inputs.append(inheritance["reference"])
@@ -1039,6 +1077,8 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
                 return item(path)
 
             native = {}
+            gldas_support = None
+            gldas_sources = []
             native_supplements = supplements
             verify_supplement_support(registration, supplements, tables, digest, module,
                 strict=(plan.get("study_area", "rectangle") != "rectangle" or
@@ -1077,6 +1117,28 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
                 if files and not reused:
                     emit(progress, "M6", "核验前置原始数据", "原始文件哈希已计算",
                          done=len(files), total=len(files), unit="文件")
+            if module == "M9" and "grid_pentad_base_gldas21__gldas21" in tables:
+                from src.M3.scr_prepare_native_support import native_support_sources
+                if any(name in supplements for name in ("event_master_gldas21__gldas21",
+                        "event_master_gldas21__chirps20", "event_master_gldas_native_025")):
+                    raise ValueError("本次 GLDAS 原生输入与外部 GLDAS 事件交接同时存在，禁止混用。")
+                gldas_support = supplements.get("grid_support")
+                if gldas_support is None:
+                    m3_receipt = json.loads((logs / "module_io_M3.json").read_bytes())
+                    candidates = [entry for entry in m3_receipt["output_files"]
+                                  if entry["path"].endswith("/grid_support.json")]
+                    if len(candidates) != 1:
+                        raise ValueError("GLDAS 复算缺少本次主网格冻结支撑记录。")
+                    gldas_support = verify_file(root, candidates[0], digest)
+                if not any(entry["path"] == gldas_support.relative_to(root).as_posix() for entry in inputs):
+                    inputs.append(native_input(gldas_support))
+                gldas_sources = native_support_sources(root, params)
+                if not gldas_sources:
+                    raise ValueError("GLDAS 原生网格复算缺少 MCD12Q1/Q2 支撑文件。")
+                for source_index, path in enumerate(gldas_sources):
+                    emit(progress, "M9", "准备 GLDAS 原生空间支撑", f"核验 {path.name}",
+                         done=source_index, total=len(gldas_sources), unit="文件", operation="校验", path=path)
+                    inputs.append(native_input(path))
             if reused:
                 if module=="M6" and plan.get("study_area")=="loess_plateau" and plan.get("method_lock_audit"):
                     from src.M6.scr_method_lock import verify_reuse_provenance
@@ -1135,6 +1197,11 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
                                 target = stage / f"{name}.parquet"
                                 write_table(target, rows, schema[name])
                                 native_supplements[name] = target
+                        if module == "M9" and gldas_sources:
+                            from .run_gldas_downstream import prepare_gldas_handoffs
+                            native_supplements = {**native_supplements, **prepare_gldas_handoffs(
+                                stage, tables, gldas_support, gldas_sources, params, plan, matrix, schema,
+                                study_bbox, progress)}
                         emit(progress, module, "执行计算")
                         result, status, details = compute_module(module, tables, native_supplements, params, plan, matrix,
                                                                  stage=stage, schema=schema, progress=progress,
@@ -1170,6 +1237,8 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
                             atomic_write(stage / "q3_product_pairs.csv", csv_bytes(schema["q3_product_pairs"]["columns"], result["q3_product_pairs"]))
                             atomic_write(stage / "q3_cross_product.csv",
                                          csv_bytes(schema["q3_cross_product"]["columns"], result["q3_cross_product"]))
+                            atomic_write(stage / "q3_native_grid.csv",
+                                         csv_bytes(schema["q3_native_grid"]["columns"], result["q3_native_grid"]))
                         if "sample_flow" in result:
                             atomic_write(stage / "sample_flow.csv",
                                          csv_bytes(schema["sample_flow"]["columns"], result["sample_flow"]))
@@ -1216,6 +1285,7 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
             if module == "M9":
                 publish_registered_report(root, stage_dir, output / "tables", "q3_product_pairs.csv", receipt, digest)
                 publish_registered_report(root, stage_dir, output / "tables", "q3_cross_product.csv", receipt, digest)
+                publish_registered_report(root, stage_dir, output / "tables", "q3_native_grid.csv", receipt, digest)
             emit(progress, module, "模块结束",
                  state="reused" if reused and state in {"passed", "descriptive_only"} else state)
     return {**plan, "run_id": record["run_id"], "module_status": statuses, "downstream": str(destination), "m1_reports": upstream["m1_reports"]}

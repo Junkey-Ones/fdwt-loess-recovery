@@ -199,6 +199,7 @@ def test_complete_flags_cannot_hide_invalid_model_exposures(field,value):
 def test_actual_q3_fitter_runs_on_shared_synthetic_events():
     """复用实际logit/cloglog及发布门，核对两组结果来源和样本一致。"""
     p=load_config(DEFAULT_CONFIG)
+    p.pop("q3_vertical", None)  # 测试历史 LAI 共同样本模型。
     p["covariates"]["core"] = []
     p["block"]["bootstrap_n"] = 3
     rng=np.random.default_rng(729)

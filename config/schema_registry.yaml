@@ -108,6 +108,12 @@ tables:
     primary_key:
     - grid_version
     - grid_id
+  gldas_native_overlap:
+    columns: [grid_version, grid_id, native_grid_version, native_gldas_grid_id, overlap_area_km2, fraction_of_target]
+    primary_key: [grid_version, grid_id, native_grid_version, native_gldas_grid_id]
+  gldas_nonprecip_coverage:
+    columns: [grid_version, grid_id, support_id, t_abs, valid_native_area_frac]
+    primary_key: [grid_version, grid_id, support_id, t_abs]
   grid_day:
     columns:
     - product_code
@@ -352,8 +358,11 @@ tables:
     columns: [comparison, sample, product_combo, estimand, followup, estimate, n_used, n_exposed, n_unexposed, ci_low, ci_high, interval_method]
     primary_key: [comparison, sample, product_combo, estimand, followup]
   q3_cross_product:
-    columns: [product_combo, soil_product, precip_product, depth_top_cm, depth_bottom_cm, n_matched_grid, n_matched_event, n_known_exposure, support_status, estimand, followup, estimate, unit, n_eligible, n_used, n_block, n_eff, n_at_risk, n_dry, n_unknown, unknown_bound_low, unknown_bound_high, n_exposed, n_unexposed, n_year, space_ci_low, space_ci_high, cluster_ci_low, cluster_ci_high, bootstrap_success, ci_low, ci_high, interval_method]
+    columns: [product_combo, soil_product, precip_product, depth_top_cm, depth_bottom_cm, n_native_grid, n_matched_grid, n_matched_event, n_known_exposure, support_status, estimand, followup, estimate, unit, n_eligible, n_used, n_block, n_eff, n_at_risk, n_dry, n_unknown, unknown_bound_low, unknown_bound_high, n_exposed, n_unexposed, n_year, space_ci_low, space_ci_high, cluster_ci_low, cluster_ci_high, bootstrap_success, ci_low, ci_high, interval_method]
     primary_key: [product_combo, estimand, followup]
+  q3_native_grid:
+    columns: [grid_version, product_combo, soil_product, precip_product, depth_top_cm, depth_bottom_cm, n_native_grid, estimand, followup, estimate, unit, n_eligible, n_used, n_block, n_eff, n_at_risk, n_dry, n_unknown, unknown_bound_low, unknown_bound_high, n_exposed, n_unexposed, n_year, space_ci_low, space_ci_high, cluster_ci_low, cluster_ci_high, bootstrap_success, ci_low, ci_high, interval_method]
+    primary_key: [grid_version, product_combo, estimand, followup]
   event_master:
     columns:
     - episode_id

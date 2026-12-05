@@ -155,8 +155,8 @@ def source_context(root, plan, config_path, params, source_alias, digest):
                 raise ValueError(f"上游冻结配置改变，禁止继承：{name}")
     current = {p.relative_to(root).as_posix(): digest(p) for folder in ("src", "workflow")
                for p in (root / folder).rglob("*.py")}
-    changed = {k for k in current.keys() | record["code_files"].keys()
-               if current.get(k) != record["code_files"].get(k)}
+    from .code_identity_compat import significant_changes
+    changed = significant_changes(record["code_files"], current)
     forbidden = {k for k in changed if k not in ALLOWED_CODE and not k.startswith("src/M7/")}
     display_code = "workflow/run_era5land.py"
     if display_code in forbidden:
@@ -238,7 +238,9 @@ def load_inheritance(root, plan, config_path, params, digest):
     checked_item(root, manifest["source_freeze"], digest)
     source_plan = {**plan, "inherit_through": manifest.get("inherit_through", "M6")}
     source, changed = source_context(root, source_plan, config_path, params, manifest["source_alias"], digest)
-    if source[0]["run_id"] != manifest["source_run_id"] or changed != manifest["changed_code"]:
+    from .code_identity_compat import PRESENTATION_CODE
+    recorded_changes = [p for p in manifest["changed_code"] if p not in PRESENTATION_CODE]
+    if source[0]["run_id"] != manifest["source_run_id"] or changed != recorded_changes:
         raise ValueError("继承来源身份或代码差异改变。")
     modules = selected_modules(manifest.get("inherit_through", "M6"))
     if [entry["module"] for entry in manifest["modules"]] != list(modules) or int(modules[-1][1:]) >= len(plan["modules"]) - 1:

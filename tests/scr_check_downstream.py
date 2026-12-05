@@ -25,8 +25,13 @@ from workflow.run_module import DEFAULT_CONFIG, load_config
 
 @pytest.fixture
 def params():
-    """读取统一参数。"""
-    return load_config(DEFAULT_CONFIG)
+    """旧 LAI/Q3 合成测试使用转向前的估计对象，不修改生产配置。"""
+    value = load_config(DEFAULT_CONFIG)
+    value.pop("q3_vertical", None)
+    value["route1"]["model_sensitivities"] = load_config(DEFAULT_CONFIG.parent / "specification_matrix.yaml")["m7_model_sensitivities"]
+    value["multiple_testing"]["families"]["q3"] = ["lai_trend_recovery_risk", "lai_trend_fr",
+        "lai_trend_deep_recovery_risk", "lai_trend_deep_fr"]
+    return value
 
 
 def synthetic_series():
@@ -406,7 +411,7 @@ def test_registered_lai_menu_options():
     from workflow.run_module import ROOT, variant_options
 
     options = {key: label for key, label, _ in variant_options(load_config(ROOT / "config/specification_matrix.yaml"))}
-    assert "5/5" in options["main"] and "4/5" in options["lai_four_of_five"]
+    assert "深层水" in options["main"] and "lai_four_of_five" not in options
     assert "fixed_season" in options
 
 

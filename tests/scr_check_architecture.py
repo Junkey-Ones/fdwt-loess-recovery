@@ -349,12 +349,18 @@ def test_windows_menu_shortcuts(monkeypatch, key, exception):
     assert "Ctrl+B" in output.getvalue() and "Ctrl+Q" in output.getvalue()
 
 
-def test_panel_selection_and_slow_batches():
+def test_panel_selection_and_slow_batches(tmp_path):
     """验证仅候选验证、关闭分支和跨窗口慢批次估时。"""
     from workflow.progress import RunProgress, emit
+    import yaml
+
+    legacy = load_config(DEFAULT_CONFIG)
+    legacy.pop("q3_vertical", None)  # 降噪菜单属于转向前的 LAI 方案。
+    config = tmp_path / "params.yaml"
+    config.write_text(yaml.safe_dump(legacy, allow_unicode=True), encoding="utf-8")
 
     plan = run_module("M7", run_alias="2026-12-02_面板预检", dry_run=True,
-                      lai_candidate="none", lai_validation=True)
+                      config_path=config, lai_candidate="none", lai_validation=True)
     assert plan["steps"]["M6"]["验证降噪候选"] == "waiting"
     assert plan["steps"]["M7"]["降噪共同样本对照"] == "disabled"
     now = [0]

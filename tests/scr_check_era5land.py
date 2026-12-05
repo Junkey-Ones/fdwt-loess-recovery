@@ -155,6 +155,53 @@ def test_m0_m1_m2_handoff(tmp_path, monkeypatch, native_support, variant):
     local.write_text(yaml.safe_dump({key: evidence for key in
                                     ("instant", "accumulated", "runoff_components", "terminal")}),
                      encoding="utf-8")
+    chirps_path = tmp_path / params["native_chirps"]["source_path"]
+    chirps_path.parent.mkdir(parents=True, exist_ok=True)
+    with Dataset(chirps_path, "w") as dataset:
+        days = (date(2021, 1, 1) - date(2015, 1, 1)).days
+        for name, size in (("time", days), ("latitude", 2), ("longitude", 2)):
+            dataset.createDimension(name, size)
+        clock = dataset.createVariable("time", "i4", ("time",))
+        clock.units = "days since 2015-01-01 00:00:00"
+        clock[:] = np.arange(days)
+        dataset.createVariable("latitude", "f8", ("latitude",))[:] = [34.075, 34.025]
+        dataset.createVariable("longitude", "f8", ("longitude",))[:] = [103.025, 103.075]
+        rain = dataset.createVariable("precip", "f4", ("time", "latitude", "longitude"), fill_value=-9999)
+        rain.units = "mm/day"
+        crs = dataset.createVariable("crs", "i4")
+        crs.grid_mapping_name, crs.semi_major_axis, crs.inverse_flattening = "latitude_longitude", 6378137., 298.257223563
+        rain[:] = 1
+    chirps_evidence = {"status": "verified", "product": "chirps20",
+        "path": params["native_chirps"]["source_path"], "sha256": digest(chirps_path),
+        "source_url": "fixture", "download_date": "2026-11-10", "license": "fixture"}
+    (tmp_path / params["native_chirps"]["evidence"]).write_text(
+        yaml.safe_dump(chirps_evidence), encoding="utf-8")
+    gldas_extra_bytes = 0
+    if not native_support:
+        # 单文件代表已完成的批量审计；M2 日读取由合成值替代，生产批量和读取另有实格式测试。
+        from src.M1 import scr_audit_alternative
+        from src.M2 import scr_prepare_gldas
+        gldas_dir = tmp_path / params["native_gldas"]["source_dir"]
+        gldas_dir.mkdir(parents=True)
+        gldas_file = gldas_dir / "fixture.nc4"
+        gldas_file.write_bytes(b"gldas synthetic source")
+        relative = gldas_file.relative_to(tmp_path).as_posix()
+        inventory = tmp_path / "metadata/local/gldas_inventory.csv"
+        inventory.write_text(f"product_code,file_path,sha256\ngldas21,{relative},{digest(gldas_file)}\n", encoding="utf-8")
+        gldas_evidence = {"status": "verified", "product": "gldas21", "source_dir": params["native_gldas"]["source_dir"],
+            "inventory_path": inventory.relative_to(tmp_path).as_posix(), "inventory_sha256": digest(inventory),
+            "source_url": "fixture", "download_date": "2026-11-10", "license": "fixture"}
+        (tmp_path / params["native_gldas"]["evidence"]).write_text(yaml.safe_dump(gldas_evidence), encoding="utf-8")
+        monkeypatch.setattr(scr_audit_alternative, "audit_gldas_sequence", lambda *a, **kw:
+            ({"status": "native_checks_passed", "n_files": 1}, [{"path": relative, "sha256": digest(gldas_file),
+             "time": "2015-01-01T00:00:00", "size": gldas_file.stat().st_size,
+             "time_bounds_present": False, "negative_evap_count": 0}]))
+        axes = (np.array([34., 34.25]), np.array([103., 103.25]))
+        fields = ("sm_l1_mm", "sm_l2_mm", "sm_l3_mm", "sm_0_100_mm", "sm_deep_mm", "p_mm", "et_loss_mm",
+                  "runoff_surface_mm", "runoff_subsurface_mm", "runoff_mm", "balance_mm")
+        daily = {name: np.ones((2, 2)) for name in fields}
+        monkeypatch.setattr(scr_prepare_gldas, "read_gldas_day", lambda *a, **kw: (daily, axes))
+        gldas_extra_bytes = gldas_file.stat().st_size + inventory.stat().st_size
     options = {"config_path": config_path, "run_alias": "2026-11-10_合成验证", "variant": variant}
     # 合成链只提供基础 LAI 交接，显式运行无降噪基线；续跑应自动沿用冻结设置。
     options["lai_validation"] = False
@@ -175,9 +222,11 @@ def test_m0_m1_m2_handoff(tmp_path, monkeypatch, native_support, variant):
         counts = [event.done for event in events if event.stage == stage and event.done]
         assert counts == list(range(1, expected + 1))
     hashes = [event for event in events if event.stage == "核验原始输入"]
-    assert hashes[-1].done == hashes[-1].total == sum((tmp_path / item[0]).stat().st_size for item in entries)
+    assert hashes[-1].done == hashes[-1].total == sum((tmp_path / item[0]).stat().st_size for item in entries) + chirps_path.stat().st_size + gldas_extra_bytes
     assert events[-1].module == "M2" and events[-1].state == "passed"
     out = Path(outcome["m2_interim"])
+    chirps_table = pq.read_table(out / "precip_pentad_era5land__chirps20.parquet")
+    assert chirps_table.num_rows == 6 * 73 * 4
     table = pq.read_table(out / "grid_pentad_base_era5land.parquet")
     assert table.num_rows == 6 * 73 * 4
     row = table.slice(table.num_rows - 4, 1).to_pylist()[0]
@@ -238,7 +287,22 @@ def test_m0_m1_m2_handoff(tmp_path, monkeypatch, native_support, variant):
             "status": "accepted", "path": support.relative_to(tmp_path).as_posix(), "sha256": digest(support),
             "sources": [{"path": entries[0][0].as_posix(), "sha256": digest(tmp_path / entries[0][0])}],
         }}), encoding="utf-8")
+        from src.M3 import scr_prepare_native_support as native_m3
+        support_source = tmp_path / "data/raw/synthetic_modis.hdf"
+        support_source.write_bytes(b"synthetic native source")
+        monkeypatch.setattr(native_m3, "native_support_sources", lambda root, cfg: [support_source])
+        def native_support_fixture(paths, native_grid, cfg, bbox, report):
+            return ([dict(grid_id=row["grid_id"], vegetation_area_frac=1., native_exclude_frac=0.,
+                valid_landcover_years=20, baseline_land_cover="grassland", phenology=[dict(year=y,
+                valid_pixel_area_frac=1., valid_native_pixels=100, segments=[[f"{y}-04-01", f"{y}-09-30"]])
+                for y in range(2015, 2021)]) for row in native_grid], {})
+        monkeypatch.setattr(native_m3, "prepare_native_support", native_support_fixture)
     route1 = runner.run_module("route1", **options)
+    m9_receipt = json.loads((Path(route1["downstream"]) / "M9" / "module_io.json").read_bytes())
+    assert "precip_pentad_era5land__chirps20" not in m9_receipt["details"].get("vertical_missing_inputs", [])
+    if not native_support:
+        assert m9_receipt["details"]["gldas_native_grid"] == "computed"
+        assert not m9_receipt["details"]["vertical_missing_inputs"]
     assert route1["module_status"]["M3"] == "passed"
     if native_support:
         m3 = Path(route1["downstream"]) / "M3"
@@ -296,9 +360,14 @@ def test_m0_m1_m2_handoff(tmp_path, monkeypatch, native_support, variant):
         runner.run_module("M7", **wrong_variant)
     assert runner.run_module("full", **inherited)["module_status"]["M9"] == "descriptive_only"
     full = runner.run_module("full", **options)
-    assert full["module_status"]["M8"] == "exited"
-    assert (outputs / "reports/route2_exit_report.md").is_file()
-    assert (outputs / "tables/route2_sample_audit.csv").is_file()
+    if params.get("q3_vertical"):
+        assert full["module_status"]["M8"] == "descriptive_only"
+        assert (outputs / "tables/q3_extended_event.csv").is_file()
+        assert (outputs / "tables/q3_extended_curve.csv").is_file()
+    else:
+        assert full["module_status"]["M8"] == "exited"
+        assert (outputs / "reports/route2_exit_report.md").is_file()
+        assert (outputs / "tables/route2_sample_audit.csv").is_file()
     assert full["module_status"]["M9"] == "descriptive_only"
     if native_support:
         assert len(calls) == 1

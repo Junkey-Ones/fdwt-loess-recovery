@@ -11,8 +11,8 @@ study_area:
       label: 黄土高原空间研究区
       description: 黄土高原边界∩现有矩形；正式放行以M0审计为准
       boundary_id: loess_plateau_prj_clip_v1
-      source_path: data/raw/Spatial_extent_of_the_Loess_Plateau.rar
-      source_kind: rar_shapefile
+      source_path: data/raw/Spatial_extent_of_the_Loess_Plateau
+      source_kind: directory_shapefile
       shape_member: fr.shp
       prj_member: fr.prj
       xml_member: fr.shp.xml
@@ -22,7 +22,12 @@ study_area:
       deviation_id: dev_study_area_loess_intersection_20261128
       source_citation: RESDC DATAID=140 黄土高原空间范围；无独立版本号，XML处理于2014–2015年，本地获取于2026年（用户确认）
       license_reference: 用户确认按RESDC注册用户科研教学规范及数据使用协议，成果标注来源致谢，不再分发或商业使用
-      source_sha256: a6e74b9d4f84d05a21af9883e8199085fe88e7593bcbb5fb9aa1a40f0cc6569e
+      source_sha256: 7a43ded7bcb4108d0509584baea000c90b8cf53997e4b604be213cd674eee178
+      archive_sha256: a6e74b9d4f84d05a21af9883e8199085fe88e7593bcbb5fb9aa1a40f0cc6569e
+      member_sha256:
+        fr.shp: 7a43ded7bcb4108d0509584baea000c90b8cf53997e4b604be213cd674eee178
+        fr.prj: 2c0b40935d9160de3f2721dac711e5d185de1fb888d8eb07577ac55fba948468
+        fr.shp.xml: d2986b83d36de008a21d986426b04907b740c0423a57d4487ef7d469eb9d5e92
       coordinate_rule: prj_authoritative_ballpark_transform
       repair_rule: make_valid_polygon_parts
 grid:
@@ -454,6 +459,17 @@ native_era5land:
   soil_water_zero_roundoff_m3_m3: 1.0e-18
   temperature_range_k: [180, 350]
   earth_radius_km: 6371.0088
+
+native_chirps:
+  resolution_deg: 0.05
+  source_path: data/raw/CHIRP5-v2.0-final/chirps-v2.0.2001-2024.subset_p05.nc
+  evidence: metadata/local/chirps_sources.yaml
+
+native_gldas:
+  resolution_deg: 0.25
+  step_hours: 3
+  source_dir: data/raw/GLDAS-2.1 Noah/GLDAS-2.1 Noah
+  evidence: metadata/local/gldas_sources.yaml
 
 downstream:
   supplement_manifest: metadata/local/downstream_inputs.json
