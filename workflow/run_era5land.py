@@ -158,6 +158,10 @@ def run_era5land(root, plan, config_path, params, load_config, progress):
     chirps_evidence_path = root / chirps_config.get("evidence", "metadata/local/chirps_sources.yaml")
     chirps_evidence_bytes = chirps_evidence_path.read_bytes() if chirps_evidence_path.is_file() else None
     chirps_evidence_hash = sha256(chirps_evidence_bytes).hexdigest() if chirps_evidence_bytes else None
+    cmfd_config = params.get("native_cmfd", {})
+    cmfd_evidence_path = root / cmfd_config.get("evidence", "metadata/local/cmfd2_sources.yaml")
+    cmfd_evidence_bytes = cmfd_evidence_path.read_bytes() if cmfd_evidence_path.is_file() else None
+    cmfd_evidence_hash = sha256(cmfd_evidence_bytes).hexdigest() if cmfd_evidence_bytes else None
     gldas_config = params.get("native_gldas", {})
     gldas_evidence_path = root / gldas_config.get("evidence", "metadata/local/gldas_sources.yaml")
     gldas_evidence_bytes = gldas_evidence_path.read_bytes() if gldas_evidence_path.is_file() else None
@@ -201,6 +205,8 @@ def run_era5land(root, plan, config_path, params, load_config, progress):
             raise ValueError("来源登记已变化，请使用新别名重新验收。")
         if m1 is not None and m1.get("chirps_evidence_sha256") != chirps_evidence_hash:
             raise ValueError("CHIRPS 来源登记已变化，请使用新别名重新验收。")
+        if m1 is not None and m1.get("cmfd_evidence_sha256") != cmfd_evidence_hash:
+            raise ValueError("CMFD 来源登记已变化，请使用新别名重新验收。")
         if m1 is not None and m1.get("gldas_evidence_sha256") != gldas_evidence_hash:
             raise ValueError("GLDAS 来源登记已变化，请使用新别名重新验收。")
         if m1 is None:
@@ -265,6 +271,75 @@ def run_era5land(root, plan, config_path, params, load_config, progress):
                     chirps = None
                     status = "failed"
                     missing.append({"product_code": "chirps20", "file_path": chirps_config.get("source_path", ""), "reason": chirps_failure})
+            cmfd, cmfd_lineage = None, []
+            if cmfd_evidence_bytes:
+                entry_c = load_config(cmfd_evidence_path, content=cmfd_evidence_bytes)
+                if entry_c.get("status") == "verified":
+                    try:
+                        from src.M1.scr_audit_cmfd import audit_cmfd
+                        inventory = (root / entry_c["inventory_path"]).resolve()
+                        source_dir = (root / cmfd_config["source_dir"]).resolve()
+                        if (entry_c.get("product") != "cmfd2" or entry_c.get("source_dir") != cmfd_config["source_dir"]
+                                or not all(entry_c.get(k) for k in ("source_url", "download_date", "license", "inventory_sha256", "time_assignment_evidence"))
+                                or entry_c.get("time_assignment") != "decoded_calendar_day"
+                                or not source_dir.is_relative_to(root / "data/raw")
+                                or not inventory.is_relative_to(root / "metadata/local") or not inventory.is_file()
+                                or digest(inventory) != entry_c["inventory_sha256"]):
+                            raise ValueError("CMFD 来源、清单或日时段归属登记不完整。")
+                        with inventory.open(encoding="utf-8-sig", newline="") as handle:
+                            inventory_rows = [row for row in csv.DictReader(handle) if row["product_code"] == "cmfd2"]
+                        paths = []
+                        hashes = {}
+                        start = min(params["time"]["year_start"], params["clim"]["base_window"][0])
+                        stop = max(params["time"]["year_end"], params["clim"]["base_window"][1])
+                        for year in range(start, stop + 1):
+                            name = f"prec_CMFD_V0200_B-01_01dy_010deg_{year}01-{year}12.nc"
+                            path = source_dir / name
+                            rel = path.relative_to(root).as_posix()
+                            rows = [r for r in inventory_rows if r["file_path"] == rel]
+                            if len(rows) != 1:
+                                raise ValueError(f"CMFD 清单缺失或重复：{name}")
+                            paths.append(path)
+                            hashes[path.as_posix()] = rows[0]["sha256"]
+                        emit(progress, "M1", "验收 CMFD 原生数据")
+                        cmfd = audit_cmfd(paths, start, stop, cmfd_config["resolution_deg"], bbox, digest, hashes,
+                            progress=lambda done, total, name: emit(progress, "M1", "验收 CMFD 原生数据", name,
+                                                                   done=done, total=total, unit="文件"))
+                        cmfd_lineage = [file_record(inventory)] + [file_record(path) for path in paths]
+                        cmfd["time_assignment_evidence"] = entry_c["time_assignment_evidence"]
+                        cmfd["records"] = [dict(row, path=Path(row["path"]).relative_to(root).as_posix()) for row in cmfd["records"]]
+                        for item in cmfd["records"]:
+                            source_id = f"cmfd2:{item['year']}"
+                            files.append({"file_id": source_id, "product_code": "cmfd2", "collection_version": "2.0",
+                                "native_variable_names": "prec", "time_start": f"{item['year']}-01-01",
+                                "time_end": f"{item['year']}-12-31", "download_date": str(entry_c["download_date"]),
+                                "source_url": entry_c["source_url"], "file_path": item["path"],
+                                "file_size_bytes": (root / item["path"]).stat().st_size, "sha256": item["sha256"],
+                                "native_resolution": cmfd_config["resolution_deg"], "time_zone": "物理日界待核实",
+                                "timestamp_meaning": entry_c["time_assignment_evidence"], "license": entry_c["license"],
+                                "unit_source": "kg m-2 s-1", "access_status": "allowed", "audit_status": "accepted",
+                                "audit_note": f"缺测像元数={item['missing_pixels']}；时间标签={item['time_of_day']}"})
+                            checks.append({"source_id": source_id, "file_sha256": item["sha256"], "product_code": "cmfd2",
+                                "collection": "2.0", **dict.fromkeys(("variable_check", "dimension_check", "coordinate_check",
+                                "time_check", "unit_check", "fill_check", "physical_range_check"), "passed"),
+                                "qc_decode_check": "not_applicable", "acceptance_status": "accepted",
+                                "time_check": "calendar_checked_physical_day_unverified",
+                                "reviewer": "M1自动元数据与数值审计", "accepted_at_utc": str(entry_c.get("verification_date", ""))})
+                        mappings.append({"mapping_id": "cmfd2:2.0:prec", "product_code": "cmfd2",
+                            "collection_version": "2.0", "native_variable_name": "prec", "canonical_field": "p_mm",
+                            "native_unit": "kg m-2 s-1", "canonical_unit": "mm/day",
+                            "scale_factor": cmfd_config["seconds_per_day"], "add_offset": 0,
+                            "sign_rule": "identity", "accumulation_type": "daily_mean_rate",
+                            "metadata_source": entry_c["source_url"], "mapping_status": "accepted",
+                            "verified_by": "M1自动元数据与数值审计", "verification_date": str(entry_c.get("verification_date", "")),
+                            "note": "日归属以独立登记的证据为准；缺测不当作零。"})
+                    except (OSError, ValueError, KeyError, RuntimeError, TypeError) as error:
+                        cmfd = {"status": "failed", "reason": str(error)}
+                        missing.append({"product_code": "cmfd2", "reason": str(error)})
+                        status = "failed"
+                else:
+                    cmfd = {"status": "conditional_skipped", "reason": "来源或日时段归属尚未正式核验。"}
+                    missing.append({"product_code": "cmfd2", "reason": cmfd["reason"]})
             gldas, gldas_records, gldas_lineage = None, [], []
             if gldas_evidence_bytes:
                 from src.M1.scr_audit_alternative import audit_gldas_sequence
@@ -339,8 +414,8 @@ def run_era5land(root, plan, config_path, params, load_config, progress):
                 annual_missing = [row.get("period", "") for row in missing
                                   if row.get("product_code") == "era5land" and row.get("period", "").startswith(str(year))]
                 coverage.append({"product_code": "era5land", "year": year,
-                    "n_source_files_expected": len(annual),
-                    "n_source_files_received": sum("sha256" in row for row in annual),
+                    "n_source_files_expected": len({row["file_path"] for row in annual}),
+                    "n_source_files_received": len({row["file_path"] for row in annual if "sha256" in row}),
                     "n_days_expected": (date(year + 1, 1, 1) - date(year, 1, 1)).days,
                     "n_pentads_expected": params["time"]["pentads_per_year"],
                     "missing_periods": ";".join(sorted(set(annual_missing))),
@@ -358,13 +433,16 @@ def run_era5land(root, plan, config_path, params, load_config, progress):
                     continue
                 coverage.append({"product_code": name, "coverage_status": "conditional_skipped"})
                 missing.append({"product_code": name, "reason": "该产品未接入本次 ERA5-Land 验收。"})
+            coverage.append({"product_code": "cmfd2", "coverage_status": (cmfd or {}).get("status", "conditional_skipped")})
             primary_files = [row for row in files if row.get("product_code") == "era5land"]
-            accepted = sum(row["audit_status"] == "accepted" for row in primary_files)
+            primary_paths = {row["file_path"] for row in primary_files}
+            accepted = sum(all(row["audit_status"] == "accepted" for row in primary_files if row["file_path"] == path)
+                           for path in primary_paths)
             reports = {"source_file_manifest": files, "source_variable_map": mappings,
                        "sop_native_acceptance": checks, "m1_missing_files": missing,
                        "sop_product_coverage": coverage,
-                       "m1_data_coverage": [{"product_code": "era5land", "n_expected": len(primary_files),
-                                             "n_received": sum("sha256" in row for row in primary_files),
+                       "m1_data_coverage": [{"product_code": "era5land", "n_expected": len(primary_paths),
+                                             "n_received": len({row["file_path"] for row in primary_files if "sha256" in row}),
                                              "n_accepted": accepted, "coverage_status": status}] + ([
                                              {"product_code": "chirps20", "n_expected": 1, "n_received": 1,
                                               "n_accepted": 1, "coverage_status": "native_time_checked"}] if chirps else
@@ -374,7 +452,7 @@ def run_era5land(root, plan, config_path, params, load_config, progress):
                                              {"product_code": "gldas21", "n_expected": gldas.get("n_files"),
                                               "n_received": len(gldas_records), "n_accepted": len(gldas_records),
                                               "coverage_status": gldas["status"]}] if gldas else []),
-                       "m1_sample_flow": [{"stage": "原生文件验收", "n_before": len(primary_files),
+                       "m1_sample_flow": [{"stage": "原生文件验收", "n_before": len(primary_paths),
                                             "n_after": accepted, "reason": "文件缺失或验收待完成"}]}
             emit(progress, "M1", "写入验收报告")
             output_files = []
@@ -399,8 +477,13 @@ def run_era5land(root, plan, config_path, params, load_config, progress):
                 atomic_write(path, json_bytes({**gldas, "evidence_sha256": gldas_evidence_hash,
                                               "lineage": gldas_lineage}))
                 output_files.append(file_record(path))
+            if cmfd is not None:
+                path = output / "reports" / "m1_cmfd_native_audit.json"
+                atomic_write(path, json_bytes({**cmfd, "evidence_sha256": cmfd_evidence_hash,
+                                              "lineage": cmfd_lineage}))
+                output_files.append(file_record(path))
             input_records = [{"path": row["file_path"], "sha256": row["sha256"]}
-                             for row in files if "sha256" in row] + chirps_lineage + gldas_lineage
+                             for row in files if "sha256" in row] + chirps_lineage + gldas_lineage + cmfd_lineage
             unique_inputs = {}
             for item in input_records:
                 if item["path"] in unique_inputs and unique_inputs[item["path"]] != item["sha256"]:
@@ -409,6 +492,7 @@ def run_era5land(root, plan, config_path, params, load_config, progress):
             m1 = {**base, "module_id": "M1", "status": status, "evidence_sha256": evidence_hash,
                   "chirps_evidence_sha256": chirps_evidence_hash, "chirps_audit": chirps,
                   "gldas_evidence_sha256": gldas_evidence_hash, "gldas_audit": gldas,
+                  "cmfd_evidence_sha256": cmfd_evidence_hash, "cmfd_audit": cmfd,
                   "input_files": [{"path": path, "sha256": value} for path, value in unique_inputs.items()],
                   "output_files": output_files}
             emit(progress, "M1", "发布验收回执")
@@ -463,20 +547,31 @@ def run_era5land(root, plan, config_path, params, load_config, progress):
                             grid = pq.read_table(stage / "grid_manifest.parquet",
                                                  columns=["grid_version", "grid_id", "lon", "lat"]).to_pylist()
                             emit(progress, "M2", "处理 CHIRPS 日候降水")
+                            chirps_weight_cache = {}
                             write_chirps_table(root / chirps_config["source_path"],
                                                stage / "precip_pentad_era5land__chirps20.parquet", grid, params,
-                                               study_geometry=record.get("study_area_audit", {}).get("geometry"))
+                                               study_geometry=record.get("study_area_audit", {}).get("geometry"),
+                                               weight_cache=chirps_weight_cache)
                             for offset in params["robustness"].get("chirps_day_offsets", []):
                                 name = "minus" if offset < 0 else "plus"
                                 write_chirps_table(root / chirps_config["source_path"],
                                     stage / f"precip_pentad_chirps_day_{name}_{abs(offset)}.parquet", grid, params,
                                     study_geometry=record.get("study_area_audit", {}).get("geometry"),
-                                    day_offset=offset)
+                                    day_offset=offset, weight_cache=chirps_weight_cache)
                             if params["robustness"].get("chirps_max_pixel_min_target_fraction") is not None:
                                 write_chirps_table(root / chirps_config["source_path"],
                                     stage / "precip_pentad_chirps_max_pixel.parquet", grid, params,
                                     study_geometry=record.get("study_area_audit", {}).get("geometry"),
-                                    spatial_method="max_pixel")
+                                    spatial_method="max_pixel", weight_cache=chirps_weight_cache)
+                        if (m1.get("cmfd_audit") or {}).get("status") == "native_checks_passed":
+                            import pyarrow.parquet as pq
+                            from src.M2.scr_prepare_cmfd import write_cmfd_table
+                            grid = pq.read_table(stage / "grid_manifest.parquet",
+                                                 columns=["grid_version", "grid_id", "lon", "lat"]).to_pylist()
+                            emit(progress, "M2", "处理 CMFD 日候降水")
+                            paths = [root / item["path"] for item in m1["cmfd_audit"]["records"]]
+                            write_cmfd_table(paths, stage / "precip_pentad_era5land__cmfd2.parquet", grid, params,
+                                study_geometry=record.get("study_area_audit", {}).get("geometry"))
                         gldas_m2 = None
                         if (m1.get("gldas_audit") or {}).get("status") == "native_checks_passed":
                             from src.M2.scr_prepare_gldas import prepare_gldas
@@ -515,6 +610,8 @@ def run_era5land(root, plan, config_path, params, load_config, progress):
                     expected.add(f"precip_pentad_chirps_day_{name}_{abs(offset)}.parquet")
                 if params["robustness"].get("chirps_max_pixel_min_target_fraction") is not None:
                     expected.add("precip_pentad_chirps_max_pixel.parquet")
+            if (m1.get("cmfd_audit") or {}).get("status") == "native_checks_passed":
+                expected.add("precip_pentad_era5land__cmfd2.parquet")
             if (m1.get("gldas_audit") or {}).get("status") == "native_checks_passed":
                 expected.update({"grid_manifest_gldas_native_025.parquet",
                     "grid_pentad_base_gldas21__gldas21.parquet", "grid_pentad_base_gldas_native_025.parquet",

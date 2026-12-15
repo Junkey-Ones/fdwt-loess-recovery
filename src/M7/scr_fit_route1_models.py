@@ -318,7 +318,7 @@ def fit_route1_models(events, exposures, risk, blocks, superblocks, params, iden
                       year_sensitivity=year_sensitivity, sample_mode=sample_mode,
                       fixed_lai_reference=fixed_lai_reference, fixed_marginal=fixed_marginal,
                       point_only=point_only,point_marginals=point_marginals,
-                      capture_calibration_reference=capture_calibration_reference)
+                      capture_calibration_reference=capture_calibration_reference, primary_fit=not exploratory)
     from src.M7.scr_accept_route1 import model_publication
     model_publication(manifests, coefficients, marginal, clear=True)
     if exploratory:
@@ -341,7 +341,7 @@ def fit_route1_models(events, exposures, risk, blocks, superblocks, params, iden
 def fit_one_model(spec, histories, core, blocks, superblocks, params, identity,
                   manifests, coefficients, marginal, uncertainty, report=None, year_sensitivity=None,
                   sample_mode="event", fixed_lai_reference=None, fixed_marginal=None,point_only=False,
-                  point_marginals=False, capture_calibration_reference=False):
+                  point_marginals=False, capture_calibration_reference=False, primary_fit=True):
     """执行单个预设模型及其两个依赖性区间。"""
     analysis, question, family, outcome, terms, candidates, test = spec
     rows = [row for row in candidates if blocks.get(row["grid_id"]) is not None
@@ -576,6 +576,20 @@ def fit_one_model(spec, histories, core, blocks, superblocks, params, identity,
         status["inference_warning"] = "自举成功率不足；保留点估计，正式联合区间和检验不放行"
         draws, margin_draws = [], []
     standard_errors = np.sqrt(np.maximum(0, np.diag(covariance))) if covariance is not None else [None]*width
+    from src.M7.scr_delete_inference import Q2, enabled, logit_delete
+    delete = analysis == "q2_fr" and primary_fit and enabled(params)
+    deletion = None
+    if delete:
+        if family != "logit" or not np.all(observation_weights == 1):
+            raise ValueError("删除簇接续模型仅支持事件等权 Logit")
+        if draws:
+            try:
+                deletion = logit_delete(design, y, beta, labels, [r["year"] for r in rows], params)
+            except (ValueError, np.linalg.LinAlgError) as exc:
+                status["inference_warning"] = f"删除簇推断未放行：{exc}"
+            else:
+                status["inference_warning"] = (None if covariance is not None else
+                    "旧双向协方差不可用，仅限制旧联合区间；删除簇区间仅限单系数")
     formal_intervals = True
     coefficients_for_model = {}
     if test:
@@ -587,6 +601,18 @@ def fit_one_model(spec, histories, core, blocks, superblocks, params, identity,
             se = None
         values = [draw[i] for draw in draws]
         boot, clustered, combined = intervals(value, values, se, alpha)
+        method = "union"
+        if delete:
+            uncertainty.append(dict(analysis_id=analysis, term=name, quantity="coefficient",
+                                    ci_method="legacy_union", ci_low=combined[0], ci_high=combined[1]))
+            se, combined = None, (None, None)
+            if deletion is not None:
+                se = deletion[0][i]
+                half, approx = deletion[1][i], deletion[2][i]
+                combined = (value-half, value+half)
+                method = Q2
+                uncertainty.append(dict(analysis_id=analysis, term=name, quantity="coefficient",
+                    ci_method="reweighted_linear_delete_max", ci_low=value-approx, ci_high=value+approx))
         formal_intervals &= combined[0] is not None
         boot_se = float(np.std(values, ddof=1)) if len(values) > 1 else 0.0
         p = max(erfc(abs(value)/(sqrt(2)*error)) for error in (boot_se, se)) if boot_se and se else None
@@ -596,9 +622,11 @@ def fit_one_model(spec, histories, core, blocks, superblocks, params, identity,
             coefficients.append(output)
         output.update(scale="original" if family in ("median", "mean") else "link", estimate=value,
                       std_error=float(se) if se is not None else None, ci_low=combined[0], ci_high=combined[1],
-                      ci_method="union" if combined[0] is not None else None,
+                      ci_method=method if combined[0] is not None else None,
                       p_raw=p if name == term and test else None,
                       standardization=(f"mean={scales[name][0]};sd={scales[name][1]}" if name in scales else None))
+        if delete:
+            output.update(deletion[3][i] if deletion is not None else {"delete_status": "not_released"})
         uncertainty.extend(interval_rows(analysis, name, "coefficient", boot, clustered, bootstrap_method(params)))
     if (test and coefficients_for_model[term].get("p_raw") is not None and
             (not analysis.endswith("_I") or use_margins)) or (

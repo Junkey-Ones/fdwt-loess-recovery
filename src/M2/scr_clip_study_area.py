@@ -73,10 +73,24 @@ def native_overlap(row, tile):
     return (y*width+x)[good].astype(np.int32), area[good]
 
 
+def intersection_areas(polygon, cells):
+    """内部像元直接取完整面积，仅对边界相交像元执行几何求交。"""
+    if np.ndim(cells) == 0:
+        return shapely.area(shapely.intersection(polygon, cells))
+    shapely.prepare(polygon)
+    inside = shapely.contains_properly(polygon, cells)
+    overlapping = shapely.intersects(polygon, cells)
+    areas = np.zeros(cells.shape, dtype=float)
+    areas[inside] = shapely.area(cells[inside])
+    boundary = overlapping & ~inside
+    areas[boundary] = shapely.area(shapely.intersection(polygon, cells[boundary]))
+    return areas
+
+
 def angular_overlap(wkb, west, south, east, north):
     """在单位球圆柱等积面计算地形 posting 的裁剪权重（球面立体角）。"""
     geometry = shapely.from_wkb(wkb)
     polygon = transform(lambda x, y, z=None: (np.deg2rad(x), np.sin(np.deg2rad(y))), geometry)
     cells = shapely.box(np.deg2rad(west), np.sin(np.deg2rad(south)),
                         np.deg2rad(east), np.sin(np.deg2rad(north)))
-    return shapely.area(shapely.intersection(polygon, cells)), polygon.area
+    return intersection_areas(polygon, cells), polygon.area

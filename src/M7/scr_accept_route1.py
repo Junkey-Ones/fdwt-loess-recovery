@@ -144,6 +144,8 @@ def model_report(result, details):
         level = row["inference_level"]
         if level in ("formal", "sensitivity_interval"):
             status = "计算通过，区间已放行"
+            if row.get("inference_warning"):
+                status += "；" + row["inference_warning"]
         elif level == "point_estimate":
             status = "仅保留点估计：" + (row.get("inference_warning") or "联合区间未放行")
         elif row.get("support_gate") != "passed":
@@ -153,6 +155,8 @@ def model_report(result, details):
         lines.append(f"|{row.get('sensitivity','本方案')}|{row['analysis_id']}|{row['n_event']}|"
                      f"{row.get('n_resampling_block')}|{row.get('bootstrap_success')}/{row.get('bootstrap_requested')}|"
                      f"{row.get('bootstrap_failure_counts') or '—'}|{status}|")
+    if any(r.get("ci_method") == "logit_exact_delete_max" for r in result.get("model_result", [])):
+        lines.extend(["", "接续概率采用精确逐簇删除最大方差，只放行逐系数区间。原联合区间和重新估权近似见 route1_model_uncertainty。"])
     for row in details["ipcw_applicability"]:
         lines.append(f"- IPCW {row['version']}：{row['status']}")
     for model,status in details["firth_applicability"].items():
@@ -163,6 +167,21 @@ def model_report(result, details):
         for row in result["q3_vertical_estimates"]:
             lines.append(f"|{row['estimand']}|{row['followup']}|{row['n_used']}/{row['n_eligible']}|"
                          f"{row['estimate']}|{row['unit']}|{row['interval_method']}|")
+        for row in result["q3_vertical_estimates"]:
+            if row.get("delete_status"):
+                lines.append(f"\n固定窗储量差删除簇诊断 {row['delete_status']}，"
+                             f"旧双向矩阵 {row.get('cluster_covariance_status')}，"
+                             f"目标系数 Wild {row.get('scalar_wild_status')}。")
+    if "recovery_checks" in result:
+        lines.extend(["", "## 事后补充分析", "",
+                      "固定窗按窗末未恢复且后续结局可判者分析。配对差使用固定匹配空间区间。",
+                      "次旱同候优先，净概率只作敏感性。回归均为探索性点估计。", "",
+                      "|分析|分组|使用/候选|估计值|状态|", "|---|---|---:|---:|---|"])
+        for r in result["recovery_checks"]:
+            lines.append(f"|{r['analysis']}|{r['subgroup']}|{r['n_used']}/{r['n_eligible']}|"
+                         f"{r.get('estimate')}|{r['status']}|")
+    if details.get("pending"):
+        lines.extend(["", "## 未通过项", "", *[f"- {item}" for item in details["pending"]]])
     return "\n".join(lines) + "\n"
 
 

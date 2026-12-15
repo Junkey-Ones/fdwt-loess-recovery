@@ -22,6 +22,8 @@ def load_m5_revision(root, plan, config_path, params, load_config, digest):
                      for p in (root / directory).rglob("*.py")}
     changes = significant_changes(old_files, current_files)
     if "src/M5/scr_derive_outcomes.py" not in changes:
+        if "src/M6/scr_prepare_static.py" in changes and "M6" in plan["modules"]:
+            return load_soil_coverage_revision(root, plan, config_path, params, digest, frozen, current_files, changes)
         return None
     allowed = {"src/M5/scr_derive_outcomes.py", "src/M7/scr_route1_summary.py",
                "src/M10/scr_audit_handoffs.py", "workflow/run_downstream.py",
@@ -141,3 +143,55 @@ def load_after_m5(root, plan, config_path, params, load_config, digest, frozen, 
                     code_snapshot={key: (root / key).read_text(encoding="utf-8") for key in sorted(changed)},
                     input_snapshot=snapshots)
     return {"context": context, "manifest": manifest, "previous": reference}
+
+
+def load_soil_coverage_revision(root, plan, config_path, params, digest, frozen, current, changes):
+    """只允许登记的 SoilGrids 覆盖修复与 WGS84 适配，复核 M0–M5 后从 M6 接续。"""
+    from .inherit_upstream import validate_receipt_chain, checked_item
+
+    soil = "src/M6/scr_prepare_static.py"
+    allowed = {soil, "workflow/resume_m5.py", "workflow/run_downstream.py"}
+    # 本次修复前后精确身份；任何其他 M6 科学变化均须另行登记。
+    expected_before = "95793958d370f26022e30120882f048c22952087e8d292db1d7ce8826648cecb"
+    expected_after = "f0eb6ee4c4c026ebe81a1eadc6a2a1e2ae81cf03e5ee110cb1402f043ffb79e2"
+    if (changes - allowed or frozen["code_files"].get(soil) != expected_before
+            or current.get(soil) != expected_after):
+        raise ValueError("变更超出已登记的 SoilGrids 无交集修复范围，请使用新别名。")
+    downstream_path = "workflow/run_downstream.py"
+    old_downstream = frozen["code_snapshot"][downstream_path].replace("\r\n", "\n")
+    old_branch = '                elif module == "M5":\n                    inputs.append(revision["previous"])'
+    new_branch = '                elif module == "M5" and revision.get("previous"):\n                    inputs.append(revision["previous"])'
+    if old_branch not in old_downstream or (root / downstream_path).read_text(encoding="utf-8") != old_downstream.replace(old_branch, new_branch, 1):
+        raise ValueError("下游编排变更超出本次 M6 接续范围。")
+    context = frozen_context(root, plan, config_path, params, digest, historical=True)
+    record, _, _, logs, _ = context
+    for key, expected in record["input_sha256"].items():
+        if digest(root / key) != expected:
+            raise ValueError(f"M6 接续不可复用已变化的冻结输入：{key}")
+    for key, expected in record.get("study_area_audit", {}).get("external_input_sha256", {}).items():
+        if digest(root / key) != expected:
+            raise ValueError(f"研究区边界已变化：{key}")
+    references = []
+    for module in ("M1", "M2", "M3", "M4", "M5"):
+        path = logs / f"module_io_{module}.json"
+        receipt = validate_receipt_chain(root, path, module, params, digest)
+        if (receipt["run_id"], receipt["module_id"], receipt["status"]) != (record["run_id"], module, "passed"):
+            raise ValueError(f"{module} 冻结回执未通过或身份不符。")
+        if module != "M1":
+            for item in receipt["input_files"]:
+                checked_item(root, item, digest)
+        if module == "M1":
+            for config, receipt_key in (("native_era5land", "evidence_sha256"),
+                                        ("native_chirps", "chirps_evidence_sha256"),
+                                        ("native_cmfd", "cmfd_evidence_sha256"),
+                                        ("native_gldas", "gldas_evidence_sha256")):
+                source = root / params[config]["evidence"]
+                if not source.is_file() or digest(source) != receipt.get(receipt_key):
+                    raise ValueError(f"{config} 来源登记已变化。")
+        references.append({"path": path.relative_to(root).as_posix(), "sha256": digest(path)})
+    manifest = {"base_run_id": record["run_id"], "starts_at": "M6",
+                "reason": "soilgrids_coverage_and_wgs84_area_weighted",
+                "upstream_receipts": references,
+                "code_files": {key: current[key] for key in sorted(changes)},
+                "code_snapshot": {key: (root / key).read_text(encoding="utf-8") for key in sorted(changes)}}
+    return {"context": context, "manifest": manifest}

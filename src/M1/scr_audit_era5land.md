@@ -6,13 +6,13 @@ M1 和 M2 共用原生土壤水读取规则。解码后将区间 `[-1e-18, 0)` m
 
 ## 输入与输出
 
-- 输入为同一别名的 M0 正式冻结、`data/raw/era5_land/` 三个正式批次及末日补档、`metadata/local/era5land_sources.yaml`。
+- 当前输入为同一别名的 M0 正式冻结、`data/raw/ERA5-land-huangtu/` 瞬时及累计月文件和次年元旦补档，以及 `metadata/local/era5land_huangtu_batch_sources.yaml`。累计文件同时包含降水、蒸散及两个径流分量。
 - `runoff_components` 提供两个径流分量，末日结算使用 `accumulated` 的次年元旦补档。重叠的 `surface_runoff` 单分量批次留作核对。2003 年 1 月和 2023 年 12 月首三个日历日的实值、坐标及缺测掩膜抽查一致。
 - 报告位于 `outputs/{run_alias}/reports/`。M1 回执位于 `logs/{run_alias}/module_io_M1.json`。年度日和候的逐格点有效数由 M2 判定。
 
 ## 来源登记
 
-在 `metadata/local/era5land_sources.yaml` 为 `instant`、`accumulated`、`runoff_components`、`terminal` 分别建立以下结构。示例字段必须依据该批次的实际下载记录填写。只有确实核实对应证据时才填写受控取值。
+在配置指定的来源登记中为 `instant`、`accumulated`、`runoff_components`、`terminal` 分别建立以下结构。示例字段必须依据该批次的实际下载记录填写。只有确实核实对应证据时才填写受控取值。
 
 ```yaml
 instant:

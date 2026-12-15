@@ -54,12 +54,13 @@ def expected_files(settings, first, last):
             stop = datetime(year + (month == 12), month % 12 + 1, 1)
             for group, fields in FIELDS.items():
                 kind = "instant" if group == "instant" else "accumulated"
-                path = Path(settings["raw_root"]) / "era5_land" / group / (
+                directory = "accumulated" if group == "runoff_components" and settings.get("runoff_in_accumulated") else group
+                path = Path(settings["raw_root"]) / settings.get("source_dir", "era5_land") / directory / (
                     f"ERA5-Land_{kind}_{year}_{month:02d}.nc"
                 )
                 yield path, group, fields, start, stop
     start = datetime(last + 1, 1, 1)
-    path = Path(settings["raw_root"]) / "era5_land/accumulated" / (
+    path = Path(settings["raw_root"]) / settings.get("source_dir", "era5_land") / "accumulated" / (
         f"ERA5-Land_accumulated_{last + 1}_01.nc"
     )
     yield path, "accumulated", (*FIELDS["accumulated"], *FIELDS["runoff_components"]), start, start + timedelta(hours=1)
@@ -246,7 +247,8 @@ def audit_era5land(root, params, bbox, evidence, progress, runtime=None):
         batch = evidence.get(key, {})
         if not isinstance(batch, dict):
             raise ValueError(f"来源登记 {key} 须为映射。")
-        row = {"file_id": relative.as_posix(), "file_path": relative.as_posix(),
+        file_id = f"{relative.as_posix()}#{group}" if settings.get("runoff_in_accumulated") and group == "runoff_components" else relative.as_posix()
+        row = {"file_id": file_id, "file_path": relative.as_posix(),
                "product_code": PRODUCT, "native_variable_names": ",".join(fields),
                "time_start": start.isoformat(), "time_end": (stop - timedelta(hours=1)).isoformat()}
         check = {"source_id": row["file_id"], "product_code": PRODUCT}

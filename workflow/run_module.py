@@ -125,6 +125,8 @@ def run_m0_audit(plan, config_path, params, matrix, params_bytes, matrix_bytes, 
     if params.get("q3_vertical"):
         amendment = params["q3_vertical"]["amendment"]
         paths.append(amendment)
+    if rule := params["infer"].get("delete_inference"):
+        paths.append(rule["amendment"])
     for index, path in enumerate(paths):
         emit(progress, "M0", "读取协议与登记", done=index, total=len(paths), unit="文件",
              operation="读取", path=ROOT / path)
@@ -262,6 +264,8 @@ def run_module(module_id, config_path=DEFAULT_CONFIG, run_id=None, run_alias=Non
     study_area = study_area or previous_area or params.get("study_area", {}).get("default", "rectangle")
     if study_area not in options:
         raise ValueError("研究区选项尚未登记。")
+    if "rectangle_bbox" in options[study_area]:
+        params["study_area"]["rectangle_bbox"] = options[study_area]["rectangle_bbox"]
     if previous_area is not None and study_area != previous_area:
         raise ValueError("同一运行别名不能切换研究区，请使用新别名从M0重新冻结。")
     matrix = load_config(matrix_path, content=matrix_bytes)
@@ -448,7 +452,7 @@ def wizard(args, panel):
         source_product = source_record.get("product_combo", products["main"])
         args.product_combo = source_product if source_product in products["combinations"] else products["main"]
         if len(products["combinations"]) > 1:
-            product_names = {"era5land": "ERA5-Land", "gldas21": "GLDAS-2.1 Noah", "chirps20": "CHIRPS v2.0"}
+            product_names = {"era5land": "ERA5-Land", "gldas21": "GLDAS-2.1 Noah", "chirps20": "CHIRPS v2.0", "cmfd2": "CMFD v2.0"}
             options = []
             for key in products["combinations"]:
                 land, precip = key.split("__")
@@ -467,7 +471,7 @@ def wizard(args, panel):
             tuple((key, value["label"], value.get("description", "") +
                    (f"；边界登记状态 {value.get('acceptance_status', 'pending')}" if key != "rectangle" else ""))
                   for key, value in area_options.items()),
-            current_record.get("study_area", "rectangle"), section="03/05  数据与规范")
+            current_record.get("study_area", params.get("study_area", {}).get("default", "rectangle")), section="03/05  数据与规范")
         if current_path.is_file() and args.study_area != current_record.get("study_area", "rectangle"):
             raise ValueError("该别名已冻结其他研究区，请返回并输入新别名。")
         selection = frozen_lai_selection(current_record, args.config_path, params)

@@ -3,3 +3,5 @@ run_alias,run_id,interim_root,frozen_root,outputs_path,logs_path
 2026-12-03_深层水扩展分析,v1.3.1__319e89dabd05__de2c482f7e2a__seed_m0_v1,data/interim,data/frozen,outputs/2026-12-03_深层水扩展分析,logs/2026-12-03_深层水扩展分析
 2026-12-04_深层水跨产品分析,v1.3.1__0f52aee49afa__0ad7a7a14b04__seed_m0_v1,data/interim,data/frozen,outputs/2026-12-04_深层水跨产品分析,logs/2026-12-04_深层水跨产品分析
 2026-12-05_深层水跨产品分析,v1.3.1__0f52aee49afa__300d11014e53__seed_m0_v1,data/interim,data/frozen,outputs/2026-12-05_深层水跨产品分析,logs/2026-12-05_深层水跨产品分析
+2026-12-05_深层水跨产品深层验证,v1.3.1__ccd2fa652450__1b79686a94b4__seed_m0_v1,data/interim,data/frozen,outputs/2026-12-05_深层水跨产品深层验证,logs/2026-12-05_深层水跨产品深层验证
+2026-12-06_三源交叉深层水分析,v1.3.1__916a70a66467__b45ef6a69238__seed_m0_v1,data/interim,data/frozen,outputs/2026-12-06_三源交叉深层水分析,logs/2026-12-06_三源交叉深层水分析

@@ -465,6 +465,14 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
         if params.get("q3_vertical"):
             from src.M7.scr_vertical_estimates import estimate_vertical, vertical_sample_flow
             cohort = read("event_vertical_cohort")
+            from src.M7.scr_supplement import controls, landmark, regress
+            emit(progress, module, "匹配非闪旱时段并核查固定暴露窗口")
+            checks = controls(event_pentads(events, ["deep_smp"]), cohort, params)
+            checks.extend(landmark(cohort, risk, params))
+            dose = [dict(r, rain10=r["early_p_mm"]/10 if r["early_p_mm"] is not None else None)
+                    for r in cohort if r["risk_eligible"]]
+            checks.extend(regress("dose_per_10mm", dose, "rain10", "storage_change_mm", False, params))
+            result["recovery_checks"] = checks
             result["q3_vertical_estimates"] = estimate_vertical(cohort, params, two_way_wild=True)
             details["q3_model_status"] = [dict(estimand=r["estimand"], followup=r["followup"],
                 status="interval_released" if r["ci_low"] is not None and r["ci_high"] is not None else r["interval_method"],
@@ -666,7 +674,6 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
             for minimum in params["trend"]["sensitivity_min_valid_years"]
             for row in trend_estimates(result["q1_annual"], params, minimum_years=minimum)
         ]
-        status = "descriptive_only"
         from src.M7.scr_accept_route1 import model_publication
         model_publication(result["model_fit_manifest"], result["model_result"], result["model_marginal"])
         model_publication(result["sensitivity_model_manifest"], result["sensitivity_model_result"],
@@ -684,33 +691,20 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
                 else "not_required_for_fitted_model" if row.get("convergence_status") == "fitted"
                 else "requires_failure_diagnosis_before_firth")
             for row in result["model_fit_manifest"] if row["model_family"] == "logit"}
-        details["pending"] = ["当前冻结版本的端到端实数据验收",
-                              "完整模型的有限样本覆盖率尚未确立；简单模拟不能代替",
-                              "PSM仅提供固定匹配样本条件关联，未提供总体ATT及匹配选择不确定性"]
-        if any(row["status"] == "requires_ipcw_model" for row in details["ipcw_applicability"]):
-            details["pending"].append("当前样本触发IPCW条件，删失模型尚未实现")
-        if "requires_conditional_implementation" in details["firth_applicability"].values():
-            details["pending"].append("当前模型触发Firth条件，惩罚似然敏感性尚未实现")
-        if any(row.get("union_status") != "available" for row in result["q1_recovery_risk"]):
-            details["pending"].append("Q1部分候的空间×年份联合区间未放行")
-        if details["q1_companions"] != "passed":
-            details["pending"].append("Q1年度伴随诊断缺少输入")
-        if any(s["interval_status"] != "available" for s in
-               [details["q1_recovery_risk"], *details["q1_recovery_risk_sensitivity"].values()]):
-            details["pending"].append("Q1部分候或随访期的空间自举区间未通过支撑门槛")
     elif module == "M8":
         from src.M8.scr_extend_vertical import extend_vertical
         events = read("event_master")
         columns = ["deep_smp", "p_mm", "pet_loss_mm", "runoff_surface_mm", "year", "pentad"]
         emit(progress, module, "计算双起点随访、降水水量与分层结果")
         result = extend_vertical(read("event_vertical_cohort"), event_pentads(events, columns), params)
-        status = "descriptive_only"
         details["analysis_role"] = "观察性扩展"
     elif module == "M9":
         main = read("event_master")
         vertical = bool(params.get("q3_vertical"))
         if vertical:
             from src.M7.scr_vertical_estimates import estimate_vertical
+            from src.M9.scr_recovery_checks import same_anchor, agreement
+            result["product_checks"] = []
             result["q3_product_pairs"] = []
             result["q3_native_grid"] = []
             result["q3_anchor_sensitivity"] = []
@@ -720,6 +714,7 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
             details["chirps_day_sensitivity"] = "missing_inputs"
             details["chirps_spatial_sensitivity"] = "missing_inputs"
             reference_cohort = read("event_vertical_cohort")
+            rain_cohorts = {}
             from src.M9.scr_paired_vertical import paired_estimates
             result["q3_cross_product"] = [dict(row, product_combo=plan["product_combo"])
                                           for row in read("q3_vertical_estimates")]
@@ -762,10 +757,11 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
                     from src.M9.scr_replace_precipitation import replace_precipitation
                     rows = product_pentads(rain_table, main, ["year", "pentad", "p_mm"])
                     cohort = replace_precipitation(main, reference_cohort, rows, params)
+                    rain_cohorts[combo] = cohort
                     offsets = params["robustness"].get("chirps_day_offsets", [])
                     offset_names = {offset: f"precip_pentad_chirps_day_{'minus' if offset < 0 else 'plus'}_{abs(offset)}"
                                     for offset in offsets}
-                    if offsets and all(name in tables for name in offset_names.values()):
+                    if combo.endswith("__chirps20") and offsets and all(name in tables for name in offset_names.values()):
                         from src.M9.scr_chirps_day_sensitivity import chirps_day_sensitivity
                         cohorts = {0: cohort}
                         for offset, source in offset_names.items():
@@ -774,7 +770,7 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
                         result["q3_chirps_day_sensitivity"].extend(chirps_day_sensitivity(cohorts, params))
                         details["chirps_day_sensitivity"] = "computed"
                     max_source = "precip_pentad_chirps_max_pixel"
-                    if max_source in tables:
+                    if combo.endswith("__chirps20") and max_source in tables:
                         from src.M9.scr_chirps_day_sensitivity import chirps_day_sensitivity
                         max_rows = product_pentads(max_source, main, ["year", "pentad", "p_mm"])
                         maximum = replace_precipitation(main, reference_cohort, max_rows, params)
@@ -840,6 +836,10 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
                     continue
                 raise ValueError(f"事件匹配需要相同网格与空间支撑：{combo}")
             matches = match_grid_events(main, alternatives, params["robustness"]["match_tolerance"])
+            if vertical and combo == "gldas21__gldas21" and pentad_name in supplements:
+                emit(progress, module, "核查同网格同最低候深层解除")
+                result["product_checks"].append(same_anchor(matches, main, alternatives, reference_cohort,
+                                                           product_pentads, pentad_name, params))
             if (vertical and combo == "gldas21__gldas21"
                     and "precip_pentad_era5land__chirps20" in supplements):
                 from src.M9.scr_anchor_sensitivity import anchor_sensitivity
@@ -887,7 +887,25 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
                         dict(row, sample=f"matched_events_tolerance_{tolerance}")
                         for row in paired_estimates(reference_cohort, cohort, plan["product_combo"], combo,
                                                     params, pair_map))
-        status = "descriptive_only"
+        if vertical and {"era5land__chirps20", "era5land__cmfd2"} <= rain_cohorts.keys():
+            from math import isfinite
+            fields = ("early_extreme", "storage_change_mm", "early_p_mm", "window_p_mm",
+                      "prior_precip_mm", "deep_smp_min", "season_sin", "season_cos", "smp_min", "year")
+            cohorts = [reference_cohort, rain_cohorts["era5land__chirps20"], rain_cohorts["era5land__cmfd2"]]
+            eligible = [{r["episode_id"] for r in cohort if r["risk_eligible"]
+                         and all(r.get(k) is not None and isfinite(r[k]) for k in fields)} for cohort in cohorts]
+            common = set.intersection(*eligible)
+            subset = [[r for r in cohort if r["episode_id"] in common] for cohort in cohorts]
+            result["product_checks"].extend(agreement(subset, params))
+            for index, combo in enumerate(("era5land__chirps20", "era5land__cmfd2"), start=1):
+                sides = (0, 1) if index == 1 else (1,)
+                for row in paired_estimates(subset[0], subset[index], plan["product_combo"], combo, params,
+                                            sides=sides, three_source=True):
+                    result["q3_product_pairs"].append(dict(row, comparison="three_rain_products",
+                                                           sample="three_source_common"))
+            details["three_rain_products"] = {"status": "computed", "n_common": len(common)}
+        elif vertical:
+            details["three_rain_products"] = {"status": "missing_inputs"}
         details["missing"] = missing
         if vertical:
             native_names = ("event_master_gldas_native_025", "grid_pentad_gldas_native_025",
@@ -913,6 +931,9 @@ def compute_module(module, tables, supplements, params, plan, matrix, stage=None
                 soil, rain = row["product_combo"].split("__")
                 bottom = params["deep"]["era5_depth_cm" if soil == "era5land" else "gldas_depth_cm"]
                 row.update(soil_product=soil, precip_product=rain, depth_top_cm=bottom[0], depth_bottom_cm=bottom[1])
+    if module in ("M7", "M8", "M9"):
+        from .accept_downstream import assess
+        status = assess(module, result, details, params)
     return result, status, details
 
 
@@ -1063,6 +1084,7 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
                       **{name: f"{name}.csv" for name in ("model_fit_manifest", "model_result", "model_marginal",
                                                         "route1_model_uncertainty", "q2_fr_spatial")}}
     if params.get("q3_vertical"):
+        route1_reports["recovery_checks"] = "recovery_checks.csv"
         route1_reports["q3_vertical_estimates"] = "q3_vertical_estimates.csv"
         route1_reports["q3_vertical_sample_flow"] = "q3_vertical_sample_flow.csv"
         route1_reports = {name: target for name, target in route1_reports.items()
@@ -1080,11 +1102,12 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
                                                               plan.get("variant", "main"),record["code_hash"]))
         m2_path = logs / "module_io_M2.json"
         index_outputs(json.loads(m2_path.read_bytes()))
-        chirps_name = "precip_pentad_era5land__chirps20"
-        if chirps_name in tables:
-            if chirps_name in supplements and supplements[chirps_name] != tables[chirps_name]:
-                raise ValueError("CHIRPS 同时存在本次 M2 和外部交接，禁止不加区分地选择。")
-            supplements[chirps_name] = tables[chirps_name]
+        for rain_product in ("chirps20", "cmfd2"):
+            rain_name = f"precip_pentad_era5land__{rain_product}"
+            if rain_name in tables:
+                if rain_name in supplements and supplements[rain_name] != tables[rain_name]:
+                    raise ValueError(f"{rain_product} 同时存在本次 M2 和外部交接，禁止不加区分地选择。")
+                supplements[rain_name] = tables[rain_name]
         base_inputs = [item(m2_path), *evidence]
         if inheritance:
             base_inputs.append(inheritance["reference"])
@@ -1124,7 +1147,7 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
             if revision:
                 if int(module[1:]) >= revision_start:
                     inputs.append(item(revision_path))
-                elif module == "M5":
+                elif module == "M5" and revision.get("previous"):
                     inputs.append(revision["previous"])
             reused = receipt_path.exists()
             if revision and int(module[1:]) < revision_start and not reused:
@@ -1250,9 +1273,12 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
                             if capture and ("vegetation_grid_year" not in native or
                                             not params["lai"].get("denoise_validation", {}).get("enabled",False)):
                                 raise ValueError("测量扰动须由原生LAI生成完整栈，并启用降噪验证。")
+                            from .runtime import terrain_thread_limit
+                            terrain_threads = terrain_thread_limit(plan["runtime"])
+                            emit(progress, "M6", "准备原生输入", f"地形计算使用 {terrain_threads} 个线程")
                             prepared = prepare_native_inputs(native, tables, params, bbox,
                                 lambda stage, detail, **counts: emit(progress, "M6", stage, detail, **counts),
-                                workers=plan["runtime"]["effective"]["workers"],
+                                workers=terrain_threads,
                                 native_stack_path=stage / "lai_native_stacks.parquet" if capture else None,
                                 native_failure_path=(stage / "lai_denoise_failure.parquet" if
                                     "vegetation_grid_year" in native else None))
@@ -1307,6 +1333,8 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
                                 schema["q3_anchor_sensitivity"]["columns"], result["q3_anchor_sensitivity"]))
                             atomic_write(stage / "cross_product_match_sensitivity.csv", csv_bytes(
                                 schema["cross_product_match_sensitivity"]["columns"], result["cross_product_match_sensitivity"]))
+                            atomic_write(stage / "product_checks.csv", csv_bytes(
+                                schema["product_checks"]["columns"], result["product_checks"]))
                             atomic_write(stage / "q3_product_pairs.csv", csv_bytes(schema["q3_product_pairs"]["columns"], result["q3_product_pairs"]))
                             atomic_write(stage / "q3_cross_product.csv",
                                          csv_bytes(schema["q3_cross_product"]["columns"], result["q3_cross_product"]))
@@ -1364,6 +1392,7 @@ def run_downstream(root, plan, config_path, params, load_config, progress):
                     publish_registered_report(root, stage_dir, output / "tables", "q3_anchor_sensitivity.csv", receipt, digest)
                 if "cross_product_match_sensitivity.csv" in {Path(item["path"]).name for item in receipt["output_files"]}:
                     publish_registered_report(root, stage_dir, output / "tables", "cross_product_match_sensitivity.csv", receipt, digest)
+                publish_registered_report(root, stage_dir, output / "tables", "product_checks.csv", receipt, digest)
                 publish_registered_report(root, stage_dir, output / "tables", "q3_product_pairs.csv", receipt, digest)
                 publish_registered_report(root, stage_dir, output / "tables", "q3_cross_product.csv", receipt, digest)
                 publish_registered_report(root, stage_dir, output / "tables", "q3_native_grid.csv", receipt, digest)

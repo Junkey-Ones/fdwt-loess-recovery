@@ -163,7 +163,47 @@ def audit_protocol(params, schema, matrix, freeze, documents, inputs):
            and all(version in inputs[path].decode("utf-8-sig").partition("\n")[0]
                    for path in documents),
            "协议原文、参数、Schema、规范矩阵和冻结登记的版本一致性")
+    if rule := params["infer"].get("delete_inference"):
+        from src.M7.scr_delete_inference import FIELDS, EXTRA, REVISION, Q2, Q3
+        entries = [r for r in csv.DictReader(StringIO(inputs["config/deviation_log.csv"].decode("utf-8-sig")))
+                   if r["deviation_id"] == REVISION]
+        record("delete_inference_revision",
+               (rule.get("revision"), rule.get("q2"), rule.get("q3")) == (REVISION, Q2, Q3)
+               and len(entries) == 1 and entries[0]["status"] == "approved"
+               and entries[0]["outcome_seen"] == "yes"
+               and entries[0]["preregistered_or_posthoc"] == "posthoc_method_revision"
+               and REVISION.encode() in inputs.get(rule["amendment"], b"")
+               and params["multiple_testing"]["family_alpha"] == .05
+               and set(FIELDS) <= set(schema["tables"]["model_result"]["columns"])
+               and all(set(EXTRA) <= set(schema["tables"][name]["columns"]) for name in
+                       ("q3_vertical_estimates", "q3_product_pairs", "q3_cross_product", "q3_native_grid")),
+               "单系数逐簇删除须冻结修订、偏离审批和诊断字段")
     if vertical := params.get("q3_vertical"):
+        check = params.get("recovery_checks", {})
+        revision = "posthoc_recovery_checks_20261215"
+        entries = [r for r in csv.DictReader(StringIO(inputs["config/deviation_log.csv"].decode("utf-8-sig")))
+                   if r["deviation_id"] == revision]
+        record("recovery_checks_revision",
+               check.get("revision") == revision and check.get("calipers") == [5,2,10]
+               and len(entries) == 1 and entries[0]["status"] == "approved"
+               and entries[0]["outcome_seen"] == "yes"
+               and entries[0]["preregistered_or_posthoc"] == "posthoc_method_revision"
+               and revision.encode() in inputs.get(params["infer"].get("delete_inference",{}).get("amendment"), b"")
+               and vertical["dry_percentile"] == 20
+               and params["products"]["main"] == "era5land__era5land"
+               and set(params["products"]["combinations"]) <= {"era5land__era5land","era5land__chirps20",
+                   "era5land__cmfd2","gldas21__gldas21","gldas21__chirps20"}
+               and {"n_at_landmark","n_censored_before","n_censored_after"} <= set(
+                   schema["tables"].get("recovery_checks",{}).get("columns",[]))
+               and all({"n_release","n_competing","n_tied"} <= set(schema["tables"][k]["columns"])
+                       for k in ("q3_vertical_estimates","q3_cross_product","q3_native_grid"))
+               and {"space_ci_low","space_ci_high","cluster_ci_low","cluster_ci_high","year_wild_status",
+                    "year_wild_ci_low","year_wild_ci_high","year_wild_bootstrap_success"} <= set(
+                        schema["tables"]["q3_product_pairs"]["columns"])
+               and vertical["exposure_end"] == 2 and vertical["followup"] == params["route1"]["recovery_risk_h"] == 12
+               and all(schema["tables"].get(name,{}).get("primary_key") == ["analysis","subgroup"]
+                       for name in ("recovery_checks","product_checks")),
+               "五项事后分析须同步冻结修订、登记、时间窗和输出主键")
         record("q3_vertical_revision",
                bool(inputs.get(vertical["amendment"])) and bool(vertical["revision"])
                and 0 < vertical["dry_percentile"] < 100

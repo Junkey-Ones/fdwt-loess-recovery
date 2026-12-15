@@ -4,9 +4,16 @@
 """
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from functools import lru_cache
 from statistics import NormalDist
 
 import numpy as np
+
+
+@lru_cache(maxsize=8192)
+def normal_quantile(probability):
+    """复用重复经验概率的标准正态分位数。"""
+    return NormalDist().inv_cdf(probability)
 
 
 def gringorten(values, value, settings):
@@ -102,5 +109,5 @@ def build_climatology(rows, support, params, combo):
                                 "sm_rank_n": len(sm), "p95_mm": threshold, "p95_n": len(rain_values),
                                 "p_nonzero_n": positive, "p95_usable": usable,
                                 "balance_rank_n": len(balance), "balance_p": probability,
-                                "w": NormalDist().inv_cdf(probability) if probability is not None else None})
+                                "w": normal_quantile(probability) if probability is not None else None})
     return climate, pentads, active

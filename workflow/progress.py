@@ -116,7 +116,7 @@ class RunProgress:
             runtime = plan["runtime"]
             effective = runtime["effective"]
             capacity = (runtime["profile"], effective["workers"], effective["io_workers"],
-                        int(effective["memory_gib"]))
+                        effective.get("terrain_threads", effective["workers"]), int(effective["memory_gib"]))
             signature = sha256(json.dumps([identity["run_id"], plan["product_combo"], plan["variant"],
                                            capacity, modes, files],
                                           sort_keys=True).encode()).hexdigest()

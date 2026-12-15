@@ -143,9 +143,9 @@ def monthly_values(task):
         return field[:, ::-1 if iy[0] > iy[-1] else 1, ::-1 if ix[0] > ix[-1] else 1]
 
     def daily_mean(array):
-        # 保留原空间索引生成的时间连续布局，避免改变小时求和次序。
-        array = np.asfortranarray(array)
-        return array.reshape(-1, 24, *array.shape[1:]).mean(axis=1)
+        # 将小时维移至连续末轴，保持原逐日求和顺序并减少跨步内存访问。
+        shaped = array.reshape(-1, 24, *array.shape[1:])
+        return np.transpose(shaped, (0, 2, 3, 1)).copy().mean(axis=-1)
 
     values = {}
     with Dataset(paths["instant"]) as source:

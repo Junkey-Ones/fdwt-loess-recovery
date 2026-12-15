@@ -20,7 +20,7 @@ def _variance(contrast_score, groups):
     return terms[0] + terms[1] - terms[2]
 
 
-def year_wild_two_way(design, outcome, space, years, *, term, repetitions, seed, alpha, min_success_fraction):
+def year_wild_two_way(design, outcome, space, years, *, term, repetitions, seed, alpha, min_success_fraction, scalar_only=False):
     """年份 Rademacher 乘子、未受限残差及三项双向协方差学生化区间。"""
     x = np.asarray(design, dtype=float)
     y = np.asarray(outcome, dtype=float)
@@ -45,7 +45,7 @@ def year_wild_two_way(design, outcome, space, years, *, term, repetitions, seed,
     from src.M7.scr_cluster_scores import multiway_covariance
     _, covariance_audit = multiway_covariance(x.T @ x, x * residual[:, None],
                                                list(space), list(years))
-    if covariance_audit["status"] != "available":
+    if covariance_audit["status"] != "available" and not (scalar_only and covariance_audit["status"] == "non_psd"):
         return dict(status="non_psd_covariance" if covariance_audit["status"] == "non_psd"
                     else covariance_audit["status"], requested=repetitions, success=0,
                     n_space=n_space, n_year=n_year,
@@ -85,7 +85,7 @@ def year_wild_two_way(design, outcome, space, years, *, term, repetitions, seed,
 
 
 def year_wild_two_way_fwl(design, outcome, space, years, fixed_effect_year, *,
-                          term, repetitions, seed, alpha, min_success_fraction):
+                          term, repetitions, seed, alpha, min_success_fraction, scalar_only=False):
     """先投影年份固定效应；仅当固定效应年与乘子簇年一致时使用年份乘子。"""
     x = np.asarray(design, dtype=float)
     y = np.asarray(outcome, dtype=float)
@@ -103,7 +103,7 @@ def year_wild_two_way_fwl(design, outcome, space, years, fixed_effect_year, *,
     centered_x = x - (sums / sizes[:, None])[labels]
     centered_y = y - (y_sums / sizes)[labels]
     return year_wild_two_way(centered_x, centered_y, space, years, term=term, repetitions=repetitions,
-                             seed=seed, alpha=alpha, min_success_fraction=min_success_fraction)
+                             seed=seed, alpha=alpha, min_success_fraction=min_success_fraction, scalar_only=scalar_only)
 
 
 def simulate_coverage(settings, seed):

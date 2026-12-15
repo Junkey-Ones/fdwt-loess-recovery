@@ -44,11 +44,13 @@ def trajectory(series, anchor, last, threshold, horizon, definition, next_start)
     previous_wet = False
     for step in range(1, horizon+1):
         t = anchor+step
-        if definition == "before_next" and next_start is not None and t >= next_start:
+        if definition == "net_censor_next" and next_start is not None and t >= next_start:
             return step-1, None, "next_event"
         value = series.get(t, {}).get("deep_smp")
         if not finite(value):
             return step-1, None, "series_end" if t > last else "missing"
+        if definition == "before_next" and next_start is not None and t >= next_start:
+            return step, None, "next_event"
         wet = value > threshold
         if wet and (definition != "two_wet" or previous_wet):
             return step, step, "released"
@@ -65,7 +67,8 @@ def curve(rows, key, horizon, params):
     """按空间块汇总风险集和首次解除事件，缺测在最后有效候删失。"""
     blocks = sorted({r["block_id"] for r in rows})
     index = {b:i for i,b in enumerate(blocks)}
-    counts = np.zeros((len(blocks), 2, horizon))
+    competing = key[1] == "before_next"
+    counts = np.zeros((len(blocks), 3 if competing else 2, horizon))
     reasons = defaultdict(int)
     for row in rows:
         observed, released, reason = row["tracks"][key]
@@ -75,8 +78,13 @@ def curve(rows, key, horizon, params):
             counts[block, 1, released-1] += 1
         else:
             reasons[observed, reason] += 1
+            if competing and reason == "next_event":
+                counts[block, 2, observed-1] += 1
 
     def survival(totals):
+        if competing:
+            from src.M7.scr_supplement import cif
+            return 1-cif(totals)
         risk, released = totals
         hazard = np.divide(released, risk, out=np.full_like(risk, np.nan), where=risk > 0)
         surv = np.cumprod(1-hazard)
@@ -168,7 +176,7 @@ def extend_vertical(cohort, groups, params):
                 anchors.append(("recovery",terminal))
             next_start = None if r["next_start_offset"] is None else start+r["next_start_offset"]
             for anchor, time in anchors:
-                for definition in ("first_wet","two_wet","before_next"):
+                for definition in ("first_wet","two_wet","before_next","net_censor_next"):
                     r["tracks"][anchor,definition] = trajectory(series,time,ends[key],threshold,horizon,definition,next_start)
             for anchor, time in anchors:
                 # 需要观察至次年首候；首次解除早于该候时可明确未持续跨年。

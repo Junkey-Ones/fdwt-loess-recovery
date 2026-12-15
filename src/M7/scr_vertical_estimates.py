@@ -16,6 +16,8 @@ def vertical_sample_flow(cohort, params):
     risk = ("起始与最低候均通过活跃窗条件", lambda r: r["risk_eligible"])
     return [*flow("dry_at_root_recovery", [("条件A", lambda r: r["condition_a"]),
                                           ("终止候深层有效", lambda r: r["dry_at_end"] is not None)]),
+            *flow("deep_release_before_next_drought", [risk, ("最低候深层亏缺", lambda r:
+                  r["deep_smp_min"] is not None and r["deep_smp_min"] <= threshold)]),
             *flow("deep_release_probability", [risk, ("最低候深层有效", lambda r: r["deep_smp_min"] is not None),
                                                   ("最低候深层亏缺", lambda r: r["deep_smp_min"] <= threshold)]),
             *flow("early_extreme_storage_difference", [risk, ("早期降水可判", lambda r: r["early_extreme"] is not None),
@@ -25,7 +27,7 @@ def vertical_sample_flow(cohort, params):
                                               ("season_sin", "season_cos", "smp_min", "deep_smp_min", "prior_precip_mm", "year")))])]
 
 
-def estimate_vertical(cohort, params, *, storage_only=False, two_way_wild=False):
+def estimate_vertical(cohort, params, *, storage_only=False, two_way_wild=False, primary_storage=None):
     """以事件为分析单位，按固定空间块重抽样，缺测随访在最后有效候删失。"""
     settings = params["q3_vertical"]
     horizon = settings["followup"]
@@ -101,7 +103,23 @@ def estimate_vertical(cohort, params, *, storage_only=False, two_way_wild=False)
             offset = row["next_start_offset"]
             return min(row["followup_observed"], max(0, offset-1)) if offset is not None else row["followup_observed"]
 
-        summarize("deep_release_before_next_drought", risk,
+        from src.M7.scr_supplement import cif, competing_counts
+        # 三条曲线配对重抽，原净概率和后续结局沿用原来的随机序列。
+        counts = np.zeros((3, horizon), dtype=int)
+        ties = np.zeros(horizon, dtype=int)
+        for r in risk:
+            counts += competing_counts(r, steps)
+            if r["release_time"] is not None and r["release_time"] == r["next_start_offset"]:
+                ties[r["release_time"]-1] += 1
+        saved_state = rng.bit_generator.state
+        for name, tie, swap in (("deep_release_before_next_drought", False, False),
+                                ("next_drought_before_release", False, True),
+                                ("release_first_tie_sensitivity", True, False)):
+            rng.bit_generator.state = saved_state
+            summarize(name, risk, lambda r: competing_counts(r, steps, tie),
+                      lambda x: cif(x[[0,2,1]] if swap else x), "fraction", steps.tolist(), len(risk))
+        rng.bit_generator.state = saved_state
+        summarize("net_release_censor_next", risk,
                   lambda r: np.array([steps <= before_next(r),
                                       (steps <= before_next(r)) & (steps == (r["release_time"] or -1))]),
                   recovery, "fraction", steps.tolist(), len(risk))
@@ -117,7 +135,13 @@ def estimate_vertical(cohort, params, *, storage_only=False, two_way_wild=False)
                 row["n_at_risk"] = sum(r["followup_observed"] >= row["followup"] for r in risk)
             elif row["estimand"] == "confirmed_deep_release_probability":
                 row["n_at_risk"] = sum(r["sustained_observed"] >= row["followup"] for r in risk)
-            elif row["estimand"] == "deep_release_before_next_drought":
+            elif row["estimand"] in ("deep_release_before_next_drought", "next_drought_before_release",
+                                     "release_first_tie_sensitivity"):
+                j = row["followup"]-1
+                moved = int(ties[j]) if row["estimand"] == "release_first_tie_sensitivity" else 0
+                row.update(n_at_risk=int(counts[0,j]), n_release=int(counts[1,j])+moved,
+                           n_competing=int(counts[2,j])-moved, n_tied=int(ties[j]))
+            elif row["estimand"] == "net_release_censor_next":
                 row["n_at_risk"] = sum(before_next(r) >= row["followup"] for r in risk)
     adjustment = ["early_extreme", "season_sin", "season_cos", "smp_min", "deep_smp_min", "prior_precip_mm"]
     eligible = [r for r in cohort if r["risk_eligible"]]
@@ -155,8 +179,10 @@ def estimate_vertical(cohort, params, *, storage_only=False, two_way_wild=False)
             row["fwl_wild_status"] = "insufficient_support"
     year_count = len({r["cluster_year"] for r in complete})
     row["n_year"] = year_count
-    if (row["space_ci_low"] is not None and min(row["n_exposed"], row["n_unexposed"]) >= params["infer"]["min_event_per_arm"]
-            and year_count >= params["infer"]["year_score_bootstrap"]["min_clusters"]):
+    supported = (row["space_ci_low"] is not None
+                 and min(row["n_exposed"], row["n_unexposed"]) >= params["infer"]["min_event_per_arm"]
+                 and year_count >= params["infer"]["year_score_bootstrap"]["min_clusters"])
+    if supported:
         from scipy.stats import t
         from src.M7.scr_cluster_scores import multiway_covariance
         x = np.stack([design_row(r) for r in complete])
@@ -205,9 +231,39 @@ def estimate_vertical(cohort, params, *, storage_only=False, two_way_wild=False)
             low, high = row["estimate"] - half, row["estimate"] + half
             row.update(cluster_ci_low=low, cluster_ci_high=high, ci_low=min(low, row["space_ci_low"]),
                        ci_high=max(high, row["space_ci_high"]), interval_method="space_and_two_way_envelope")
+    from src.M7.scr_delete_inference import Q3, enabled, fwl_delete
+    if primary_storage is None:
+        primary_storage = not storage_only
+    if primary_storage and enabled(params):
+        # 保留原先完整矩阵放行及区间外包络，绝不作为删除失败的替代区间。
+        row.update(legacy_method=row["interval_method"], legacy_low=row["ci_low"], legacy_high=row["ci_high"],
+                   ci_low=None, ci_high=None, delete_status="insufficient_support",
+                   interval_method="point_only" if row["estimate"] is not None else "not_estimable")
+        if supported and row["estimate"] is not None:
+            blocks = [r["block_id"] for r in complete]
+            clusters = [r["cluster_year"] for r in complete]
+            fixed = [r["year"] for r in complete]
+            core = x[:, 1:1+len(adjustment)]
+            alpha = params["multiple_testing"]["family_alpha"]
+            try:
+                evidence, half = fwl_delete(core, y, blocks, clusters, fixed, row["estimate"], alpha)
+            except (ValueError, np.linalg.LinAlgError) as exc:
+                row["delete_status"] = str(exc)
+            else:
+                row.update(evidence, ci_low=row["estimate"]-half, ci_high=row["estimate"]+half,
+                           interval_method=Q3)
+                if two_way_wild and wild_settings.get("enabled") and wild_settings.get("fwl_enabled"):
+                    scalar = year_wild_two_way_fwl(core, y, blocks, clusters, fixed, term=0,
+                        repetitions=wild_settings["repetitions"], seed=params["random"]["seed"], alpha=alpha,
+                        min_success_fraction=params["block"]["bootstrap_min_success_fraction"], scalar_only=True)
+                    row.update(scalar_wild_status=scalar["status"], scalar_wild_low=scalar.get("ci_low"),
+                               scalar_wild_high=scalar.get("ci_high"), scalar_wild_success=scalar["success"])
+                from src.M7.scr_delete_inference import additive_half
+                added = additive_half(core, y, blocks, fixed, alpha)
+                row.update(additive_low=row["estimate"]-added, additive_high=row["estimate"]+added)
     return output
 
 
-def estimate_storage_difference(cohort, params, *, two_way_wild=False):
+def estimate_storage_difference(cohort, params, *, two_way_wild=False, primary_storage=False):
     """使用主模型调整集和空间×年份区间估计固定窗水量差。"""
-    return estimate_vertical(cohort, params, storage_only=True, two_way_wild=two_way_wild)[0]
+    return estimate_vertical(cohort, params, storage_only=True, two_way_wild=two_way_wild, primary_storage=primary_storage)[0]

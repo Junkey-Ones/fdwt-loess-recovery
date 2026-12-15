@@ -38,11 +38,16 @@ def replace_precipitation(events, cohort, batches, params):
                     if 0 <= center < (last-first+1)*count:
                         pools[1+center%count].append(rain)
         thresholds = {}
+        by_length = defaultdict(list)
         for pentad, values in pools.items():
             if len(values) >= settings["min_n"] and sum(v > 0 for v in values) >= settings["p95_min_nonzero_n"]:
-                threshold = float(np.percentile(values, params["fr"]["percentile"]))
-                if threshold > 0:
-                    thresholds[pentad] = threshold
+                by_length[len(values)].append((pentad, values))
+        for group_values in by_length.values():
+            quantiles = np.percentile(np.asarray([values for _, values in group_values]),
+                                      params["fr"]["percentile"], axis=1)
+            for (pentad, _), value in zip(group_values, quantiles):
+                if value > 0:
+                    thresholds[pentad] = float(value)
         for event in group:
             start = event["t_min"]
             flags = []

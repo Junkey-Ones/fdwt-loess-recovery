@@ -1,5 +1,7 @@
 # 统一运行入口
 
+[2026-12-15 推断修订](../docs/统计方法修订_20261215.md)　M0 额外读取 infer.delete_inference.amendment 并将其纳入输入身份。
+
 在项目根目录运行 `.\.venv\Scripts\python.exe -m workflow.run_module`。中文向导使用编号菜单选择运行范围、数据组合和显示方式。选择指定模块后，可以输入一个或多个模块编号。最后核对依赖顺序、运行别名、数据组合、规范和输出路径，再开始预检。重定向时使用逐行提示。
 
 入口读取 params.yaml、specification_matrix.yaml 和 dag.yaml。运行进度和提示经 [终端面板](terminal_panel.md) 写入标准错误，JSON 计划写入标准输出。
@@ -19,3 +21,5 @@ Python 入口使用 `runtime={"profile": "custom", "workers": 4, "memory_gib": 6
 已登记M7求解器修复的只读上游继承后，向导选择M7会验证并复用M1–M6，只计算新M7。准备入口及边界见[继承说明](inherit_upstream.md)。
 
 跨别名接力可在向导中选择来源和连续复用终点 M2–M6，并执行至 M3–M7；也可使用 `--inherit-from` 与 `--inherit-through`。正式接力沿用严格上游兼容性与哈希校验，详情见 [继承说明](inherit_upstream.md)。
+
+M6 地形汇总使用共享瓦片的线程，自动档最多 4 线程（自定义档可按需提高），其上限依据请求线程数和单线程内存预算单独计算；进入 M6 时重新探测可用内存并调整。M1/M2 仍按各自任务内存和读盘并发限制进程，避免把线程和进程按相同内存成本处理。

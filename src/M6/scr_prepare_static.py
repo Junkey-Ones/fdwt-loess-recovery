@@ -18,7 +18,7 @@ def grid_bounds(grid, bbox, resolution):
 
 
 def soil_values(paths, bounds, minimum, report, *, geometries=None):
-    """按完整三层厚度加权，在 Goode 等积投影内计算像元交叠。"""
+    """按完整三层厚度加权；原生投影或经纬度输出均按等积面积汇总。"""
     import rasterio
     import shapely
     from pyproj import Transformer
@@ -29,9 +29,14 @@ def soil_values(paths, bounds, minimum, report, *, geometries=None):
         base = datasets[0]
         transform = base.transform
         dx, dy = transform.a, -transform.e
-        if (base.crs is None or "Interrupted_Goode_Homolosine" not in base.crs.to_wkt()
-                or not np.allclose((dx, dy), 250, atol=.01, rtol=0) or transform.b or transform.d):
-            raise ValueError("SoilGrids 原生投影或分辨率异常。")
+        if base.crs is None or transform.b or transform.d or dx <= 0 or dy <= 0:
+            raise ValueError("SoilGrids 坐标系或网格方向无效。")
+        geographic = base.crs.to_epsg() == 4326
+        if not geographic and ("Interrupted_Goode_Homolosine" not in base.crs.to_wkt()
+                               or not np.allclose((dx, dy), 250, atol=.01, rtol=0)):
+            raise ValueError("SoilGrids 只支持原生 Goode 网格或已登记的 WGS84 经纬网。")
+        report("读取 SoilGrids", "使用 WGS84 重投影栅格，按球面等积面积汇总" if geographic
+               else "使用原生 Goode 等积网格")
         if any((d.crs,d.transform,d.shape,d.dtypes) != (base.crs,transform,base.shape,("int16",)) for d in datasets):
             raise ValueError("SoilGrids 六层网格或类型不一致。")
         arrays = []
@@ -48,6 +53,7 @@ def soil_values(paths, bounds, minimum, report, *, geometries=None):
         native.append(np.where(valid, (layers[0]*5.+layers[1]*10.+layers[2]*15.)/300., np.nan))
     project = Transformer.from_crs("EPSG:4326",base.crs.to_wkt(),always_xy=True)
     values = []
+    outside_count = 0
     for done, (w,s,e,n) in enumerate(bounds):
         if done % 16 == 0:
             report("汇总 SoilGrids", "计算原生像元与格点的交叠面积",
@@ -66,17 +72,36 @@ def soil_values(paths, bounds, minimum, report, *, geometries=None):
         l,b,r,u = polygon.bounds
         c0,c1 = max(0,int(np.floor((l-transform.c)/dx))),min(base.width,int(np.ceil((r-transform.c)/dx)))
         r0,r1 = max(0,int(np.floor((transform.f-u)/dy))),min(base.height,int(np.ceil((transform.f-b)/dy)))
+        if c0 >= c1 or r0 >= r1:
+            # 研究区格点完全处于原生子集外，不构造负维数组，也不把缺测解释为零。
+            outside_count += 1
+            values.append(dict(sand_0_30=None, sand_0_30_coverage=0.0,
+                               clay_0_30=None, clay_0_30_coverage=0.0))
+            continue
         iy,ix = np.mgrid[r0:r1,c0:c1]
         px,py = transform.c+ix*dx,transform.f-iy*dy
-        areas = shapely.area(shapely.intersection(polygon,shapely.box(px,py-dy,px+dx,py)))
+        from src.M2.scr_clip_study_area import intersection_areas
+        if geographic:
+            # 经纬度格网不能按度数面积加权；投影到单位球圆柱等积面。
+            from shapely.ops import transform as transform_geometry
+            area_polygon = transform_geometry(lambda x, y, z=None: (np.deg2rad(x), np.sin(np.deg2rad(y))), polygon)
+            cells = shapely.box(np.deg2rad(px), np.sin(np.deg2rad(py-dy)),
+                                np.deg2rad(px+dx), np.sin(np.deg2rad(py)))
+        else:
+            area_polygon = polygon
+            cells = shapely.box(px,py-dy,px+dx,py)
+        areas = intersection_areas(area_polygon, cells)
+        target_area = area_polygon.area
         record = {}
         for name,layer in zip(("sand_0_30","clay_0_30"),native):
             data=layer[iy,ix]
             valid=np.isfinite(data)
             area=areas[valid].sum()
-            record[name+"_coverage"]=float(min(1.,area/polygon.area))
-            record[name]=float(np.dot(areas[valid],data[valid])/area) if area and area/polygon.area>=minimum else None
+            record[name+"_coverage"]=float(min(1.,area/target_area))
+            record[name]=float(np.dot(areas[valid],data[valid])/area) if area and area/target_area>=minimum else None
         values.append(record)
+    report("汇总 SoilGrids", f"{outside_count} 个格点完全位于土壤栅格覆盖范围外，保留缺测",
+           done=len(bounds), total=len(bounds), unit="格点")
     return values, int(all_zero.sum())
 
 

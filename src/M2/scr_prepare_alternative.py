@@ -136,7 +136,8 @@ def aggregate_precip_area(values, weights, target_area, min_valid_fraction, *, r
                      where=(covered > 0) & (coverage >= min_valid_fraction)), coverage
 
 
-def chirps_pentad_batches(path, grid, params, *, study_geometry=None, day_offset=0, spatial_method="mean"):
+def chirps_pentad_batches(path, grid, params, *, study_geometry=None, day_offset=0, spatial_method="mean",
+                          weight_cache=None):
     """读取已验收 CHIRPS 日 NetCDF，逐候返回与主网格同序的降水和覆盖率。
 
     调用方须提供 M1 接受的源文件、实际冻结研究区和 M2 格点；本函数
@@ -165,10 +166,21 @@ def chirps_pentad_batches(path, grid, params, *, study_geometry=None, day_offset
         if len(lat) < 2 or len(lon) < 2:
             raise ValueError("CHIRPS 网格轴不足以验证分辨率。")
         native_resolution = float(params["native_chirps"]["resolution_deg"])
-        weights, target = overlap_weights(grid, lat, lon,
-            native_resolution=native_resolution, target_resolution=params["grid"]["resolution_deg"],
-            rectangle_bbox=params["study_area"]["rectangle_bbox"],
-            segmentize_deg=params["study_area"]["segmentize_deg"], study_geometry=study_geometry)
+        identity = (tuple((row["grid_version"], row["grid_id"], row["lon"], row["lat"]) for row in grid),
+                    native_resolution, params["grid"]["resolution_deg"],
+                    tuple(params["study_area"]["rectangle_bbox"]), params["study_area"]["segmentize_deg"], study_geometry)
+        if weight_cache is not None and weight_cache:
+            if (weight_cache["identity"] != identity or not np.array_equal(weight_cache["lat"], lat)
+                    or not np.array_equal(weight_cache["lon"], lon)):
+                raise ValueError("CHIRPS 权重缓存与当前网格或研究区不一致。")
+            weights, target = weight_cache["weights"], weight_cache["target"]
+        else:
+            weights, target = overlap_weights(grid, lat, lon,
+                native_resolution=native_resolution, target_resolution=params["grid"]["resolution_deg"],
+                rectangle_bbox=params["study_area"]["rectangle_bbox"],
+                segmentize_deg=params["study_area"]["segmentize_deg"], study_geometry=study_geometry)
+            if weight_cache is not None:
+                weight_cache.update(identity=identity, lat=lat.copy(), lon=lon.copy(), weights=weights, target=target)
         for period in calendar:
             count = period["n_days"]
             first = period["start_date"]
@@ -205,7 +217,7 @@ def chirps_pentad_batches(path, grid, params, *, study_geometry=None, day_offset
 
 
 def write_chirps_table(source, destination, grid, params, *, study_geometry=None, day_offset=0,
-                       spatial_method="mean"):
+                       spatial_method="mean", weight_cache=None):
     """向调用方提供的暂存目录写出 M9 降水表；不得覆盖已有文件。
 
     来源验收、输入哈希、运行身份、暂存目录发布和模块回执由编排入口负责。
@@ -225,7 +237,8 @@ def write_chirps_table(source, destination, grid, params, *, study_geometry=None
                         ("valid_native_area_frac", pa.float64())])
     with pq.ParquetWriter(path, schema) as writer:
         for period, precip, coverage in chirps_pentad_batches(source, grid, params, study_geometry=study_geometry,
-                                                              day_offset=day_offset, spatial_method=spatial_method):
+                                                              day_offset=day_offset, spatial_method=spatial_method,
+                                                              weight_cache=weight_cache):
             count = len(grid)
             table = pa.table({"grid_version": [row["grid_version"] for row in grid],
                               "grid_id": [row["grid_id"] for row in grid],

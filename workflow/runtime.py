@@ -63,14 +63,33 @@ def resolve_runtime(request=None):
         raise ValueError("自定义资源超过逻辑处理器、物理内存或工作进程上限。")
     memory = min(budget, max(0.0, available - 1)) if available is not None else min(budget, 4)
     effective_workers = max(1, min(workers, cpu, 61, int(memory / 0.75)))
+    # 地形线程共享瓦片，与 M1/M2 独立进程采用不同的内存预算。
+    # 本机基准 4 与 6 线程耗时接近，自动档优先限制额外内存；自定义档允许显式提高。
+    terrain_ceiling = min(workers, 4) if profile == "auto" else workers
+    terrain_threads = max(1, min(terrain_ceiling, cpu, 61, int(max(0.0, memory - 1.0) / 0.25)))
     effective = dict(workers=effective_workers, memory_gib=round(memory, 2),
-                     io_workers=min(io_workers, effective_workers))
+                     io_workers=min(io_workers, effective_workers), terrain_threads=terrain_threads)
     requested = dict(zip(keys, values))
     reasons = [f"{label}按本机可用资源下调" for key, label in
                zip(keys, ("工作进程数", "内存预算", "读盘并发"))
                if effective[key] < requested[key]]
     return dict(profile=profile, requested=requested, effective=effective, reasons=reasons,
                 hardware=dict(logical_cpu=cpu, total_memory_gib=total, available_memory_gib=available))
+
+
+def terrain_thread_limit(runtime):
+    """地形阶段重新探测可用内存，限制共享只读瓦片的并发线程数。"""
+    effective = runtime["effective"]
+    available = memory_gib()[1]
+    if available is None:
+        return effective.get("terrain_threads", effective["workers"])
+    requested = runtime["requested"]
+    cpu = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+    ceiling = min(requested["workers"], 4) if runtime["profile"] == "auto" else requested["workers"]
+    # 保留系统 1 GiB 和地形主线程及瓦片 1 GiB；线程工作区每个按 0.25 GiB 估算。
+    budget = min(requested["memory_gib"], max(0.0, available - 1.0))
+    safe = max(1, int(max(0.0, budget - 1.0) / 0.25))
+    return max(1, min(ceiling, cpu, 61, safe))
 
 
 def runtime_lines(runtime):
@@ -83,6 +102,7 @@ def runtime_lines(runtime):
         value = runtime[key]
         lines.append(f"{label}  {value['workers']} 进程  "
                      f"{value['memory_gib']} GiB  {value['io_workers']} 路读取")
+    lines.append(f"预估地形线程  {runtime['effective'].get('terrain_threads', runtime['effective']['workers'])}（进入 M6 时重新计算）")
     return (*lines, *runtime["reasons"])
 
 

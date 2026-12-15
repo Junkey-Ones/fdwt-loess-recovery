@@ -1,5 +1,5 @@
 study_area:
-  default: rectangle
+  default: loess_plateau
   rectangle_bbox: [102, 34, 115, 41]
   segmentize_deg: 0.0001
   options:
@@ -9,8 +9,9 @@ study_area:
       boundary_id: loess_rectangle_v2
     loess_plateau:
       label: 黄土高原空间研究区
-      description: 黄土高原边界∩现有矩形；正式放行以M0审计为准
-      boundary_id: loess_plateau_prj_clip_v1
+      description: 黄土高原边界∩新 ERA5-Land 覆盖矩形；完整保留高原范围
+      rectangle_bbox: [99, 32, 115, 42]
+      boundary_id: loess_plateau_era5_full_v1
       source_path: data/raw/Spatial_extent_of_the_Loess_Plateau
       source_kind: directory_shapefile
       shape_member: fr.shp
@@ -19,7 +20,7 @@ study_area:
       source_status: verified
       license_status: verified
       acceptance_status: accepted
-      deviation_id: dev_study_area_loess_intersection_20261128
+      deviation_id: dev_full_loess_era5_20261206
       source_citation: RESDC DATAID=140 黄土高原空间范围；无独立版本号，XML处理于2014–2015年，本地获取于2026年（用户确认）
       license_reference: 用户确认按RESDC注册用户科研教学规范及数据使用协议，成果标注来源致谢，不再分发或商业使用
       source_sha256: 7a43ded7bcb4108d0509584baea000c90b8cf53997e4b604be213cd674eee178
@@ -342,6 +343,11 @@ route2:
   multi_min_blocks: 20
   max_b_share_per_block: 0.2
 infer:
+  delete_inference:
+    revision: posthoc_delete_max_20261215
+    amendment: docs/统计方法修订_20261215.md
+    q2: logit_exact_delete_max
+    q3: fwl_delete_max
   target_power: 0.80
   year_score_calibration:
     replications: 400
@@ -467,6 +473,7 @@ products:
   - era5land__era5land
   - gldas21__gldas21
   - era5land__chirps20
+  - era5land__cmfd2
   - gldas21__chirps20
   native_grid: gldas_native_025
 output:
@@ -491,7 +498,9 @@ covariates:
 
 native_era5land:
   raw_root: data/raw
-  evidence: metadata/local/era5land_sources.yaml
+  source_dir: ERA5-land-huangtu
+  runoff_in_accumulated: true
+  evidence: metadata/local/era5land_huangtu_batch_sources.yaml
   root_layer_thickness_m: [0.07, 0.21, 0.72]
   deep_layer_thickness_m: 1.89
   kelvin_offset: 273.15
@@ -505,6 +514,12 @@ native_chirps:
   resolution_deg: 0.05
   source_path: data/raw/CHIRP5-v2.0-final/chirps-v2.0.2001-2024.subset_p05.nc
   evidence: metadata/local/chirps_sources.yaml
+
+native_cmfd:
+  resolution_deg: 0.1
+  seconds_per_day: 86400
+  source_dir: data/raw/CMFD2_prec
+  evidence: metadata/local/cmfd2_sources.yaml
 
 native_gldas:
   resolution_deg: 0.25
@@ -521,6 +536,9 @@ robustness:
   chirps_max_pixel_min_target_fraction: 0.05
 review:
   minimum_events: 30
+recovery_checks:
+  revision: posthoc_recovery_checks_20261215
+  calipers: [5, 2, 10]
 q3_vertical:
   extended_followup: [12, 18, 36]
   ai_breaks: [0.05, 0.20, 0.50, 0.65]
